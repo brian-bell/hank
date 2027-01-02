@@ -46,6 +46,21 @@ pub struct RefreshOutcome {
 }
 
 /// One roster repo's part in a refresh, for per-repo freshness reporting.
+impl RefreshOutcome {
+    pub(crate) fn warnings(&self) -> Vec<String> {
+        let mut warnings: Vec<_> = self.errors.iter().map(ToString::to_string).collect();
+        warnings.extend(self.prefix_map.collisions().iter().map(|collision| {
+            format!(
+                "id prefix `{}` is claimed by {} repos; its issues show as `{}`",
+                collision.prefix,
+                collision.repos.len(),
+                crate::snapshot::UNKNOWN_REPO,
+            )
+        }));
+        warnings
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RepoRefresh {
     /// The resolved roster path.
@@ -390,11 +405,69 @@ fn publish_hub_generation_with_counter(
     Ok(())
 }
 
+pub(crate) fn hub_generation_path(paths: &Paths) -> PathBuf {
+    hub_dir(paths).join(GENERATION_FILE)
+}
+
+/// Invalidate verified reads before mutating the hub under the lifecycle lock.
+pub(crate) fn retire_hub_generation(paths: &Paths) -> Result<(), RefreshError> {
+    let hub = hub_dir(paths);
+    match fs::symlink_metadata(&hub) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(RefreshError::Generation {
+                path: hub,
+                source: std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "hub is a symlink; run `hank reset` to recover the hub",
+                ),
+            });
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(source) => return Err(RefreshError::Generation { path: hub, source }),
+    }
+    let path = hub_generation_path(paths);
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(source) => {
+            let source = if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+                std::io::Error::new(
+                    source.kind(),
+                    "generation marker is a directory; run `hank reset` to recover the hub",
+                )
+            } else {
+                source
+            };
+            Err(RefreshError::Generation { path, source })
+        }
+    }
+}
+
 /// Read the currently published cross-process hub token.
 pub(crate) fn read_hub_generation(
     paths: &Paths,
 ) -> Result<Option<HubGenerationToken>, RefreshError> {
-    let marker = hub_dir(paths).join(GENERATION_FILE);
+    let marker = hub_generation_path(paths);
+    match fs::symlink_metadata(&marker) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            return Err(RefreshError::Generation {
+                path: marker,
+                source: std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    "expected a regular generation marker file",
+                ),
+            });
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(RefreshError::Generation {
+                path: marker,
+                source,
+            });
+        }
+    }
     match fs::read_to_string(&marker) {
         Ok(value) => Ok(Some(HubGenerationToken(value))),
         Err(source) if source.kind() == ErrorKind::NotFound => Ok(None),
@@ -470,6 +543,7 @@ pub(crate) fn run_scoped_observed(
     before_export: &(dyn Fn(&Path) + Sync),
 ) -> Result<SyncedRefresh, RefreshError> {
     let lock = acquire_hub_lock(paths)?;
+    retire_hub_generation(paths)?;
     run_scoped_observed_locked(
         bd,
         roster,
@@ -578,8 +652,8 @@ pub(crate) fn run_scoped_observed_locked(
         }
     }
 
-    // One sync hydrates the hub from every repo's fresh export. A sync failure
-    // is fatal: the hub was not updated, so the whole refresh failed.
+    // One sync hydrates the hub from the source exports. A sync failure
+    // leaves the hub unverified until a later refresh succeeds.
     let sync_started = Instant::now();
     let sync_report = bd.repo_sync(&hub).map_err(RefreshError::Sync)?;
     let sync = sync_started.elapsed();
@@ -2197,6 +2271,36 @@ mod tests {
 
         assert!(HubLock::try_acquire(&hub_dir(&paths)).unwrap().is_some());
         drop(inherited);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generation_retirement_rejects_a_symlinked_hub() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::with_base(tmp.path());
+        let other = tempfile::tempdir().unwrap();
+        let marker = other.path().join(GENERATION_FILE);
+        fs::write(&marker, "another hub's marker").unwrap();
+        fs::create_dir_all(paths.data_dir()).unwrap();
+        std::os::unix::fs::symlink(other.path(), hub_dir(&paths)).unwrap();
+
+        assert!(retire_hub_generation(&paths).is_err());
+        assert_eq!(fs::read_to_string(marker).unwrap(), "another hub's marker");
+    }
+
+    #[test]
+    fn generation_read_rejects_a_directory_as_invalid_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::with_base(tmp.path());
+        fs::create_dir_all(hub_generation_path(&paths)).unwrap();
+
+        assert!(matches!(
+            read_hub_generation(&paths),
+            Err(RefreshError::Generation { source, .. }) if source.kind() == ErrorKind::InvalidData
+        ));
+        let error = retire_hub_generation(&paths).unwrap_err();
+        assert!(error.to_string().contains("run `hank reset`"));
+        assert!(hub_generation_path(&paths).is_dir());
     }
 
     #[test]
