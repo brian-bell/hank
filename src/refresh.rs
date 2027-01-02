@@ -415,7 +415,17 @@ pub(crate) fn retire_hub_generation(paths: &Paths) -> Result<(), RefreshError> {
     match fs::remove_file(&path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(RefreshError::Generation { path, source }),
+        Err(source) => {
+            let source = if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+                std::io::Error::new(
+                    source.kind(),
+                    "generation marker is a directory; run `hank reset` to recover the hub",
+                )
+            } else {
+                source
+            };
+            Err(RefreshError::Generation { path, source })
+        }
     }
 }
 
@@ -2258,6 +2268,9 @@ mod tests {
             read_hub_generation(&paths),
             Err(RefreshError::Generation { source, .. }) if source.kind() == ErrorKind::InvalidData
         ));
+        let error = retire_hub_generation(&paths).unwrap_err();
+        assert!(error.to_string().contains("run `hank reset`"));
+        assert!(hub_generation_path(&paths).is_dir());
     }
 
     #[test]
