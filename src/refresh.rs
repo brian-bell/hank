@@ -405,9 +405,13 @@ fn publish_hub_generation_with_counter(
     Ok(())
 }
 
+pub(crate) fn hub_generation_path(paths: &Paths) -> PathBuf {
+    hub_dir(paths).join(GENERATION_FILE)
+}
+
 /// Invalidate verified reads before mutating the hub under the lifecycle lock.
 pub(crate) fn retire_hub_generation(paths: &Paths) -> Result<(), RefreshError> {
-    let path = hub_dir(paths).join(GENERATION_FILE);
+    let path = hub_generation_path(paths);
     match fs::remove_file(&path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
@@ -419,7 +423,7 @@ pub(crate) fn retire_hub_generation(paths: &Paths) -> Result<(), RefreshError> {
 pub(crate) fn read_hub_generation(
     paths: &Paths,
 ) -> Result<Option<HubGenerationToken>, RefreshError> {
-    let marker = hub_dir(paths).join(GENERATION_FILE);
+    let marker = hub_generation_path(paths);
     match fs::read_to_string(&marker) {
         Ok(value) => Ok(Some(HubGenerationToken(value))),
         Err(source) if source.kind() == ErrorKind::NotFound => Ok(None),

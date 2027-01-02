@@ -1185,8 +1185,18 @@ fn gather_verified_snapshot(
             }
             match &error {
                 CliError::VersionGate(message) => warnings.push(message.clone()),
-                CliError::Refresh(RefreshError::AlreadyRefreshing) => warnings
-                    .push("another hank is refreshing this hub; keeping the current view".into()),
+                CliError::Refresh(RefreshError::AlreadyRefreshing) => {
+                    // Subscriptions can use a committed roster even when
+                    // this attempt cannot reconcile it with the hub.
+                    if state.watcher.get().is_some()
+                        && let Ok(committed) = load_roster(paths)
+                    {
+                        state.watch_roster(paths, &committed);
+                    }
+                    warnings.push(
+                        "another hank is refreshing this hub; keeping the current view".into(),
+                    );
+                }
                 CliError::Roster(message) => {
                     state.diagnostics.record(
                         "initial_refresh",
@@ -1937,6 +1947,15 @@ mod tests {
 
     #[test]
     fn refresh_hands_a_repo_added_after_launch_to_the_watcher() {
+        refresh_updates_watcher_subscriptions(false);
+    }
+
+    #[test]
+    fn contended_refresh_hands_a_new_repo_to_the_watcher() {
+        refresh_updates_watcher_subscriptions(true);
+    }
+
+    fn refresh_updates_watcher_subscriptions(contended: bool) {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::with_base(tmp.path());
         let ra = seed_repo(tmp.path(), "ra", "ra");
@@ -1958,10 +1977,15 @@ mod tests {
         // `hank repos add rb` ran in another terminal after launch.
         roster(&[&ra, &rb]).save(paths.config_file()).unwrap();
 
+        let lock = contended.then(|| refresh::acquire_hub_lock(&paths).unwrap());
         let bd = FakeBdClient::new().with_ready(vec![issue("ra-1", 1, "Ready one")]);
-        let (snapshot, _warnings, _calls) = reloading_refresh(bd, &paths, &state);
+        let (snapshot, warnings, calls) = reloading_refresh(bd, &paths, &state);
 
-        assert!(snapshot.is_some());
+        assert_eq!(snapshot.is_some(), !contended, "{warnings:?}");
+        if contended {
+            assert!(calls.is_empty(), "{calls:?}");
+        }
+        drop(lock);
         assert!(next().ends_with("rb"), "the added repo is followed too");
         state.watcher.get().unwrap().stop();
         assert!(
@@ -2633,6 +2657,32 @@ mod tests {
         );
         assert!(result.0.is_some(), "{:?}", result.1);
         assert_eq!(metrics.calls.export, 2);
+    }
+
+    #[test]
+    fn malformed_generation_widens_a_scoped_refresh_and_allows_full_refresh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::with_base(tmp.path());
+        let ra = seed_repo(tmp.path(), "ra", "ra");
+        let rb = seed_repo(tmp.path(), "rb", "rb");
+        let config = roster(&[&ra, &rb]);
+        let bd = FakeBdClient::new();
+        let state = RuntimeRefreshState::default();
+        assert!(
+            gather_snapshot_with_state(&bd, &config, &paths, &state)
+                .0
+                .is_some()
+        );
+        let scope = HashSet::from([refresh::normalize_path(&ra)]);
+
+        for only in [Some(&scope), None] {
+            fs::write(refresh::hub_generation_path(&paths), [0xff]).unwrap();
+            let mut metrics = PipelineMetrics::default();
+            let result =
+                gather_snapshot_with_metrics(&bd, &config, &paths, &state, only, &mut metrics);
+            assert!(result.0.is_some(), "{:?}", result.1);
+            assert_eq!(metrics.calls.export, 2);
+        }
     }
 
     #[test]

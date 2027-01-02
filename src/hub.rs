@@ -25,7 +25,8 @@ use crate::cli::{CliError, load_roster, sanitize};
 use crate::config::{Config, Paths};
 use crate::refresh::{
     self, AttributionCandidate, HubGenerationToken, HubLock, RefreshError, RefreshOutcome,
-    acquire_hub_lock, publish_hub_generation, read_hub_generation, retire_hub_generation,
+    acquire_hub_lock, hub_generation_path, publish_hub_generation, read_hub_generation,
+    retire_hub_generation,
 };
 use crate::snapshot::{self, StatusFilter};
 
@@ -181,9 +182,19 @@ pub(crate) fn refresh_and_read(
     };
     (request.check_compatibility)()?;
     (request.observe_roster)(&roster);
-    let previous = match request.previous {
-        Some((token, candidate)) if generation_matches(paths, token)? => Some(candidate),
-        _ => None,
+    let previous = match (request.only, request.previous) {
+        (None, Some((_, candidate))) => Some(candidate),
+        (Some(_), Some((token, candidate))) => match generation_matches(paths, token) {
+            Ok(true) => Some(candidate),
+            Ok(false) => None,
+            Err(RefreshError::Generation { source, .. })
+                if source.kind() == std::io::ErrorKind::InvalidData =>
+            {
+                None
+            }
+            Err(error) => return Err(error.into()),
+        },
+        (_, None) => None,
     };
     let started = Instant::now();
     let witness = reconcile_witness(paths, &roster)?;
@@ -480,7 +491,13 @@ fn reset_locked(paths: &Paths, _lock: &HubLock) -> Result<bool, HubError> {
     // Remove a real directory recursively; unlink a symlink (removing the link,
     // never its target) or a stray file squatting the path.
     let result = if meta.is_dir() {
-        retire_hub_generation(paths)?;
+        // A directory cannot authenticate the hub. Deleting the hub also
+        // removes this malformed marker and allows the next refresh to recover.
+        let marker_is_directory =
+            fs::symlink_metadata(hub_generation_path(paths)).is_ok_and(|meta| meta.is_dir());
+        if !marker_is_directory {
+            retire_hub_generation(paths)?;
+        }
         fs::remove_dir_all(&hub)
     } else {
         fs::remove_file(&hub)
@@ -948,6 +965,28 @@ mod tests {
         let err = prune_repos(&bd, &paths, |_| true).unwrap_err();
 
         assert!(matches!(err, HubError::Bd(_)), "{err:?}");
+    }
+
+    #[test]
+    fn reset_discards_a_hub_with_a_directory_in_place_of_its_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::with_base(tmp.path());
+        fs::create_dir_all(hub_generation_path(&paths)).unwrap();
+        cache::save(
+            paths.cache_file(),
+            &snapshot::Snapshot {
+                rows: Vec::new(),
+                fetched_at: SystemTime::now(),
+                status: StatusFilter::Ready,
+            },
+            &Config::default(),
+        )
+        .unwrap();
+
+        reset(&paths).unwrap();
+
+        assert!(!hub_dir(&paths).exists());
+        assert!(!paths.cache_file().exists());
     }
 
     #[test]
