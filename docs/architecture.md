@@ -33,6 +33,9 @@ Source repos            Hank                              Hub (bd workspace)
   same lock through cache removal. The lock lives outside the disposable hub.
   Snapshot cache writes then use the cache lock to check their source generation
   and publish, so reset and prune win over late writes.
+  Search, status, detail, and Markdown copy take a shared read lock and queue
+  behind other hub work in the same TUI. Hub readers and writers reject a
+  symlink at the hub path. Reset can unlink it.
   Contention keeps the TUI's current rows and makes `snapshot` and `reset`
   return a busy error without touching the hub. Older Hank processes using
   `<hub>/.hank.lock` must be stopped before running this lock protocol.
@@ -44,7 +47,9 @@ Source repos            Hank                              Hub (bd workspace)
   `unwatch` hold `<config_root>/hank/.config.toml.lock` from before loading the
   roster through its atomic save, preserving concurrent changes. The lock is
   independent of the derived hub and survives config replacement. Remove
-  releases it before attempting the hub prune; readers and discovery previews
+  attempts the hub lock first and holds both locks through version validation,
+  saving, and pruning. A busy hub defers the prune. Refresh and snapshot load
+  their roster while holding the hub lock. Readers and discovery previews
   need no roster lock.
 - **Startup**: valid cached rows paint with their original age, even beyond
   the ordinary 12h cache freshness limit, while a full refresh runs. Cache

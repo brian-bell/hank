@@ -321,6 +321,54 @@ impl HubLock {
     /// Try to acquire the hub lock without blocking: `Ok(Some(lock))` on
     /// success, `Ok(None)` when another holder has it, `Err` on a real IO error.
     pub fn try_acquire(hub: &Path) -> Result<Option<HubLock>, RefreshError> {
+        let lock = Self::try_acquire_exclusive(hub)?;
+        if lock.is_some() {
+            Self::reject_symlink(hub)?;
+        }
+        Ok(lock)
+    }
+
+    fn try_acquire_exclusive(hub: &Path) -> Result<Option<Self>, RefreshError> {
+        let (file, path) = Self::open(hub)?;
+        match file.try_lock_exclusive() {
+            Ok(()) => Ok(Some(HubLock { _file: file })),
+            // Another holder may be this process via a separate open.
+            Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(None),
+            Err(source) => Err(RefreshError::Lock { path, source }),
+        }
+    }
+
+    /// Share the hub with other readers, declining during a write.
+    pub(crate) fn try_acquire_read(hub: &Path) -> Result<Option<Self>, RefreshError> {
+        let (file, path) = Self::open(hub)?;
+        match FileExt::try_lock_shared(&file) {
+            Ok(()) => {
+                let lock = Self { _file: file };
+                Self::reject_symlink(hub)?;
+                Ok(Some(lock))
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(None),
+            Err(source) => Err(RefreshError::Lock { path, source }),
+        }
+    }
+
+    fn reject_symlink(hub: &Path) -> Result<(), RefreshError> {
+        let source = match fs::symlink_metadata(hub) {
+            Ok(meta) if meta.is_symlink() => std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "the hub directory is a symlink; run hank reset to remove the link",
+            ),
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => error,
+        };
+        Err(RefreshError::Lock {
+            path: hub.to_path_buf(),
+            source,
+        })
+    }
+
+    fn open(hub: &Path) -> Result<(File, PathBuf), RefreshError> {
         let parent = hub.parent().unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent).map_err(|source| RefreshError::Lock {
             path: parent.to_path_buf(),
@@ -330,25 +378,29 @@ impl HubLock {
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
+            .read(true)
             .write(true)
             .open(&path)
             .map_err(|source| RefreshError::Lock {
                 path: path.clone(),
                 source,
             })?;
-        match file.try_lock_exclusive() {
-            Ok(()) => Ok(Some(HubLock { _file: file })),
-            // Contended: another holder (possibly this process via a separate
-            // open) has the exclusive lock. Decline rather than block.
-            Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(None),
-            Err(source) => Err(RefreshError::Lock { path, source }),
-        }
+        Ok((file, path))
     }
 }
 
 /// Acquire before inspecting or mutating the hub, including first-run init.
 pub(crate) fn acquire_hub_lock(paths: &Paths) -> Result<HubLock, RefreshError> {
     HubLock::try_acquire(&hub_dir(paths))?.ok_or(RefreshError::AlreadyRefreshing)
+}
+
+pub(crate) fn acquire_hub_read_lock(paths: &Paths) -> Result<HubLock, RefreshError> {
+    HubLock::try_acquire_read(&hub_dir(paths))?.ok_or(RefreshError::AlreadyRefreshing)
+}
+
+/// Reset may unlink a symlink under the local lock without opening its target.
+pub(crate) fn acquire_reset_lock(paths: &Paths) -> Result<HubLock, RefreshError> {
+    HubLock::try_acquire_exclusive(&hub_dir(paths))?.ok_or(RefreshError::AlreadyRefreshing)
 }
 
 static GENERATION_COUNTER: AtomicU64 = AtomicU64::new(0);

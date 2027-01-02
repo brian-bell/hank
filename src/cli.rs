@@ -15,7 +15,7 @@ use std::time::SystemTime;
 use crate::bd::{BdClient, BdError, BdVersion};
 use crate::config::{Config, Paths, RepoEntry};
 use crate::hub::{self, HubError, hub_dir};
-use crate::refresh::RefreshError;
+use crate::refresh::{HubLock, RefreshError};
 use crate::snapshot::{self, Row, StatusFilter};
 
 /// The minimum bd the version gate accepts.
@@ -382,7 +382,7 @@ fn save_roster(roster: &Config, paths: &Paths) -> Result<(), CliError> {
 }
 
 /// Serialize the complete roster load/mutate/save transaction. This lock is
-/// independent of the hub lock; remove releases it before attempting a prune.
+/// independent of the hub lock; remove takes the hub lock first when available.
 fn lock_roster(paths: &Paths) -> Result<crate::config::RosterLock, CliError> {
     crate::config::RosterLock::acquire(paths.config_file())
         .map_err(|e| CliError::Io(std::io::Error::other(e)))
@@ -461,58 +461,54 @@ pub fn run_repos_remove(
     let canonical = store_path(path);
     let expanded = expand_tilde(path);
     let matches = |p: &Path| store_path(p) == canonical || p == expanded;
-    // Gate bd before touching the roster, so an unsupported bd fails closed with
-    // nothing changed. A hub that does not track the repo needs no bd at all.
-    if !hub::tracked_repos_matching(paths, matches)?.is_empty() {
+    // Take the hub lock before the roster lock. If the hub is busy, this
+    // invocation can update the roster but must defer all hub changes.
+    let hub_lock = HubLock::try_acquire(&hub_dir(paths));
+    let roster_lock = lock_roster(paths)?;
+    let tracked = !hub::tracked_repos_matching(paths, matches)?.is_empty();
+    let (hub_lock, deferred) = match hub_lock {
+        Ok(lock) => {
+            let deferred = lock.is_none();
+            (lock, deferred)
+        }
+        // An untracked repo can be removed without writing to the data directory.
+        Err(_) if !tracked => (None, false),
+        Err(error) => return Err(error.into()),
+    };
+    if tracked {
         version_gate(&bd.version()?).map_err(CliError::VersionGate)?;
     }
-    let roster_lock = lock_roster(paths)?;
     let mut roster = load_roster(paths)?;
     let before = roster.repos.len();
     roster
         .repos
         .retain(|r| store_path(&r.path) != canonical && r.path != path);
-    if roster.repos.len() == before {
-        writeln!(
-            out,
-            "not in the roster: {}",
-            sanitize(&expanded.display().to_string())
-        )?;
-    } else {
+    let removed = roster.repos.len() != before;
+    if removed {
         save_roster(&roster, paths)?;
+    }
+
+    let pruned = if hub_lock.is_some() && tracked {
+        hub::prune_repos(bd, paths, matches)
+    } else {
+        Ok(Vec::new())
+    };
+    drop(roster_lock);
+    drop(hub_lock);
+
+    let name = sanitize(&expanded.display().to_string());
+    if removed {
+        writeln!(out, "removed {name} from the roster")?;
+    } else {
+        writeln!(out, "not in the roster: {name}")?;
+    }
+    if deferred {
         writeln!(
             out,
-            "removed {} from the roster",
-            sanitize(&expanded.display().to_string())
+            "note: another hank is refreshing the hub; re-run this command to drop the repo from the hub",
         )?;
     }
-    drop(roster_lock);
-    prune_hub(bd, paths, matches, out)
-}
-
-/// Drop the hub repos `matches` selects, under the hub lock. Skips the lock (and
-/// any output) when the hub tracks no match; when another hank holds the lock, says
-/// how to finish the prune rather than blocking.
-fn prune_hub(
-    bd: &impl BdClient,
-    paths: &Paths,
-    matches: impl Fn(&Path) -> bool,
-    out: &mut impl Write,
-) -> Result<(), CliError> {
-    if hub::tracked_repos_matching(paths, &matches)?.is_empty() {
-        return Ok(());
-    }
-    let pruned = match hub::prune_lifecycle(bd, paths, &matches) {
-        Err(HubError::Lock(RefreshError::AlreadyRefreshing)) => {
-            writeln!(
-                out,
-                "note: another hank is refreshing the hub; re-run this command to drop the repo from the hub",
-            )?;
-            return Ok(());
-        }
-        result => result?,
-    };
-    for repo in pruned {
+    for repo in pruned? {
         writeln!(
             out,
             "dropped {} from the hub",
@@ -1005,10 +1001,14 @@ mod tests {
             hub: hub_dir(&paths),
             lock_was_available: false,
         };
-        let mut err = Vec::new();
+        let mut err = LockCheckingWriter {
+            hub: hub_dir(&paths),
+            lock_was_available: false,
+        };
+        let missing = tmp.path().join("missing-repo");
 
         run_snapshot(
-            &roster(&[&ra]),
+            &roster(&[&ra, &missing]),
             &bd,
             &paths,
             StatusFilter::Ready,
@@ -1019,7 +1019,7 @@ mod tests {
         .expect("ok");
 
         assert!(
-            out.lock_was_available,
+            out.lock_was_available && err.lock_was_available,
             "snapshot output must not retain the completed refresh lock"
         );
     }
@@ -1763,6 +1763,23 @@ mod tests {
     }
 
     #[test]
+    fn remove_untracked_repo_when_hub_lock_cannot_be_opened() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::with_base(tmp.path());
+        let repo = seed_repo(tmp.path(), "ra", "ra");
+        let bd = FakeBdClient::new();
+        run_repos_add(&bd, &paths, &repo, &mut std::io::sink()).unwrap();
+        // A directory at the lock path reliably prevents opening the sidecar,
+        // including when the tests run with elevated filesystem permissions.
+        fs::create_dir_all(paths.data_dir().join(".hank.lock")).unwrap();
+
+        run_repos_remove(&bd, &paths, &repo, &mut std::io::sink()).unwrap();
+
+        assert!(reload(&paths).repos.is_empty());
+        assert!(bd.calls().is_empty());
+    }
+
+    #[test]
     fn remove_rerun_finishes_a_prune_after_the_roster_entry_is_gone() {
         // A first remove dropped the roster entry but could not prune (e.g. the hub
         // was locked); re-running must still drop the repo from the hub.
@@ -1813,7 +1830,14 @@ mod tests {
         let ra = seed_repo(tmp.path(), "ra", "ra");
         run_repos_add(&FakeBdClient::new(), &paths, &ra, &mut Vec::new()).unwrap();
         seed_hub(&paths, &[&ra.canonicalize().unwrap()]);
-        let bd = FakeBdClient::new().with_version(version("1.0.0", 1));
+        let hub = hub_dir(&paths);
+        let bd = FakeBdClient::new()
+            .with_version(version("1.0.0", 1))
+            .with_call_hook(move |call| {
+                if matches!(call, Call::Version) {
+                    assert!(HubLock::try_acquire(&hub).unwrap().is_none());
+                }
+            });
 
         let result = run_repos_remove(&bd, &paths, &ra, &mut Vec::new());
 

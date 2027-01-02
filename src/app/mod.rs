@@ -1898,6 +1898,14 @@ impl App {
         self.detail.as_ref()
     }
 
+    /// The token of the detail request still awaiting a response.
+    pub(crate) fn pending_detail_token(&self) -> Option<u64> {
+        match self.detail {
+            Some(DetailState::Loading { .. }) if !self.is_done() => Some(self.detail_seq),
+            _ => None,
+        }
+    }
+
     /// The detail pane's requested vertical scroll offset (rows). The view clamps
     /// this to the wrapped content so an over-scroll never shows blank space.
     pub fn detail_scroll(&self) -> u16 {
