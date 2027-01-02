@@ -424,6 +424,25 @@ pub(crate) fn read_hub_generation(
     paths: &Paths,
 ) -> Result<Option<HubGenerationToken>, RefreshError> {
     let marker = hub_generation_path(paths);
+    match fs::symlink_metadata(&marker) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            return Err(RefreshError::Generation {
+                path: marker,
+                source: std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    "expected a regular generation marker file",
+                ),
+            });
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(RefreshError::Generation {
+                path: marker,
+                source,
+            });
+        }
+    }
     match fs::read_to_string(&marker) {
         Ok(value) => Ok(Some(HubGenerationToken(value))),
         Err(source) if source.kind() == ErrorKind::NotFound => Ok(None),
@@ -2227,6 +2246,18 @@ mod tests {
 
         assert!(HubLock::try_acquire(&hub_dir(&paths)).unwrap().is_some());
         drop(inherited);
+    }
+
+    #[test]
+    fn generation_read_rejects_a_directory_as_invalid_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::with_base(tmp.path());
+        fs::create_dir_all(hub_generation_path(&paths)).unwrap();
+
+        assert!(matches!(
+            read_hub_generation(&paths),
+            Err(RefreshError::Generation { source, .. }) if source.kind() == ErrorKind::InvalidData
+        ));
     }
 
     #[test]
