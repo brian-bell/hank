@@ -46,6 +46,21 @@ pub struct RefreshOutcome {
 }
 
 /// One roster repo's part in a refresh, for per-repo freshness reporting.
+impl RefreshOutcome {
+    pub(crate) fn warnings(&self) -> Vec<String> {
+        let mut warnings: Vec<_> = self.errors.iter().map(ToString::to_string).collect();
+        warnings.extend(self.prefix_map.collisions().iter().map(|collision| {
+            format!(
+                "id prefix `{}` is claimed by {} repos; its issues show as `{}`",
+                collision.prefix,
+                collision.repos.len(),
+                crate::snapshot::UNKNOWN_REPO,
+            )
+        }));
+        warnings
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RepoRefresh {
     /// The resolved roster path.
@@ -390,6 +405,16 @@ fn publish_hub_generation_with_counter(
     Ok(())
 }
 
+/// Invalidate verified reads before mutating the hub under the lifecycle lock.
+pub(crate) fn retire_hub_generation(paths: &Paths) -> Result<(), RefreshError> {
+    let path = hub_dir(paths).join(GENERATION_FILE);
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(RefreshError::Generation { path, source }),
+    }
+}
+
 /// Read the currently published cross-process hub token.
 pub(crate) fn read_hub_generation(
     paths: &Paths,
@@ -470,6 +495,7 @@ pub(crate) fn run_scoped_observed(
     before_export: &(dyn Fn(&Path) + Sync),
 ) -> Result<SyncedRefresh, RefreshError> {
     let lock = acquire_hub_lock(paths)?;
+    retire_hub_generation(paths)?;
     run_scoped_observed_locked(
         bd,
         roster,
@@ -578,8 +604,8 @@ pub(crate) fn run_scoped_observed_locked(
         }
     }
 
-    // One sync hydrates the hub from every repo's fresh export. A sync failure
-    // is fatal: the hub was not updated, so the whole refresh failed.
+    // One sync hydrates the hub from the source exports. A sync failure
+    // leaves the hub unverified until a later refresh succeeds.
     let sync_started = Instant::now();
     let sync_report = bd.repo_sync(&hub).map_err(RefreshError::Sync)?;
     let sync = sync_started.elapsed();

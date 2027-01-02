@@ -28,7 +28,7 @@ use crate::bd::{BdCli, BdClient, BdError, RepoSyncReport};
 use crate::cache;
 use crate::cli::{CliError, load_roster, run_doctor, sanitize, version_gate};
 use crate::config::{Config, Paths};
-use crate::hub::{ensure_hub_locked, hub_dir, reconcile_witness};
+use crate::hub::{self, hub_dir};
 use crate::refresh::{self, AttributionGeneration, HubGenerationToken, RefreshError};
 use crate::snapshot::{self, Row, Snapshot, StatusFilter};
 use crate::ui_state;
@@ -629,33 +629,7 @@ fn reloading_refresh_worker(
     scope: RefreshScope,
     status: StatusFilter,
 ) {
-    match load_roster(&paths) {
-        Ok(roster) => {
-            state.watch_roster(&paths, &roster);
-            refresh_worker_with_state(bd, roster, paths, tx, state, scope, status)
-        }
-        Err(error) => {
-            let pending = state.startup_watch.finish(false);
-            state.diagnostics.record(
-                "initial_refresh",
-                serde_json::json!({"success": false, "error": "roster"}),
-            );
-            let _ = tx.send(Msg::RefreshStarted.into());
-            let warning = sanitize(&format!(
-                "couldn't read the roster: {error}; keeping the current view"
-            ));
-            let _ = tx.send(
-                Msg::RefreshCompleted {
-                    snapshot: None,
-                    warnings: vec![warning],
-                }
-                .into(),
-            );
-            if let Some(scope) = pending {
-                let _ = tx.send(Msg::WatchChanged(scope).into());
-            }
-        }
-    }
+    refresh_worker_for_roster(bd, None, paths, tx, state, scope, status);
 }
 
 /// The watcher's view of `roster`: [`watched_repos`] plus the repos marked
@@ -705,9 +679,9 @@ pub(crate) fn refresh_worker(
     paths: Paths,
     tx: Sender<Incoming>,
 ) {
-    refresh_worker_with_state(
+    refresh_worker_for_roster(
         &bd,
-        roster,
+        Some(&roster),
         paths,
         tx,
         Arc::new(RuntimeRefreshState::default()),
@@ -716,9 +690,22 @@ pub(crate) fn refresh_worker(
     );
 }
 
+#[cfg(test)]
 fn refresh_worker_with_state(
     bd: &impl BdClient,
     roster: Config,
+    paths: Paths,
+    tx: Sender<Incoming>,
+    state: Arc<RuntimeRefreshState>,
+    scope: RefreshScope,
+    status: StatusFilter,
+) {
+    refresh_worker_for_roster(bd, Some(&roster), paths, tx, state, scope, status);
+}
+
+fn refresh_worker_for_roster(
+    bd: &impl BdClient,
+    roster: Option<&Config>,
     paths: Paths,
     tx: Sender<Incoming>,
     state: Arc<RuntimeRefreshState>,
@@ -734,7 +721,7 @@ fn refresh_worker_with_state(
     let mut syncs = None;
     let (verified, warnings) = gather_verified_snapshot(
         bd,
-        &roster,
+        roster,
         &paths,
         &state,
         only.as_ref(),
@@ -750,27 +737,9 @@ fn refresh_worker_with_state(
         });
     let pending_watch = state.startup_watch.finish(caught_up);
     state.diagnostics.refresh(&metrics, verified.is_some());
-    let snapshot = verified.map(|(snapshot, hub_token)| {
-        // Cache only while the hub this snapshot was read from is still current:
-        // a `hank reset` (or a newer refresh's hub) since the sync must win over
-        // this worker's late, lock-free write, or the next launch would paint the
-        // discarded hub's rows from disk.
-        let map = state
-            .hub_access
-            .read()
-            .expect("hub generation state poisoned")
-            .current_hub
-            .as_ref()
-            .filter(|current| current.hub_token == hub_token)
-            .map(|current| Arc::clone(&current.candidate.prefix_map));
-        let _ = cache::save_if_with_sources(
-            paths.cache_file(),
-            &snapshot,
-            &roster,
-            map.as_deref(),
-            || refresh::read_hub_generation(&paths).ok().flatten().as_ref() == Some(&hub_token),
-        );
-        snapshot
+    let snapshot = verified.map(|read| {
+        let _ = hub::save_snapshot(&paths, &read.snapshot, &read.roster, &read.map, &read.token);
+        read.snapshot
     });
     if let Some((synced_at, repos)) = syncs {
         let _ = tx.send(Msg::RepoSyncs { synced_at, repos }.into());
@@ -863,34 +832,10 @@ pub(crate) fn detail_worker(
 /// message. No version gate, generation check, or `ensure_hub`: cached rows
 /// are openable before the first refresh publishes a verified hub.
 pub(crate) fn gather_detail(bd: &impl BdClient, paths: &Paths, id: &str) -> Result<String, String> {
-    with_hub_lock(paths, |hub| bd.show(hub, id))
+    hub::read_locked(paths, |hub| bd.show(hub, id))
         .map_err(|error| sanitize(&format!("couldn't load {id}: {error}")))
 }
 
-/// Hold the hub lifecycle lock across one read.
-///
-/// Search and status loads use [`with_verified_hub`], which also refuses until
-/// a refresh has published a generation. Detail and markdown copy stay
-/// reachable from cached rows before that, so they take only the lock: a free
-/// lock reads the hub behind the cache, and a busy lock declines instead of
-/// racing a sync or reset.
-fn with_hub_lock<T>(
-    paths: &Paths,
-    read: impl FnOnce(&Path) -> Result<T, BdError>,
-) -> Result<T, String> {
-    let hub = hub_dir(paths);
-    let _lock = match refresh::HubLock::try_acquire(&hub) {
-        Ok(Some(lock)) => lock,
-        Ok(None) => {
-            return Err("unavailable while another hank is refreshing; retry shortly".to_string());
-        }
-        Err(error) => return Err(error.to_string()),
-    };
-    read(&hub).map_err(|error| error.to_string())
-}
-
-/// Spawn a background search worker that reports over `tx`, returning its join
-/// handle so the event loop can wait for it on shutdown.
 fn spawn_search(
     tx: &Sender<Incoming>,
     paths: &Paths,
@@ -981,23 +926,7 @@ fn with_verified_hub<T>(
         .current_hub
         .clone()
         .ok_or_else(|| format!("{action} unavailable until a verified refresh completes"))?;
-    let hub = hub_dir(paths);
-    let _hub_lock = match refresh::HubLock::try_acquire(&hub)
-        .map_err(|error| sanitize(&format!("{action} failed: {error}")))?
-    {
-        Some(lock) => lock,
-        None => {
-            return Err(format!(
-                "{action} unavailable while another hank is refreshing; retry shortly"
-            ));
-        }
-    };
-    let marker = refresh::read_hub_generation(paths)
-        .map_err(|error| sanitize(&format!("{action} failed: {error}")))?;
-    if marker.as_ref() != Some(&verified.hub_token) {
-        return Err("hub changed in another hank process; refresh required".to_string());
-    }
-    let value = read(&hub).map_err(|error| sanitize(&format!("{action} failed: {error}")))?;
+    let value = hub::read_verified(paths, &verified.hub_token, action, read)?;
     Ok((value, verified))
 }
 
@@ -1093,7 +1022,7 @@ fn build_copy_with_map(
 ) -> (String, String) {
     let payload = if markdown {
         // Lock failure and `bd show` failure both keep the cached row.
-        let issue = with_hub_lock(paths, |hub| bd.show_issue(hub, &row.issue.id))
+        let issue = hub::read_locked(paths, |hub| bd.show_issue(hub, &row.issue.id))
             .unwrap_or_else(|_| row.issue.clone());
         context::markdown_block(&issue, &row.repo_name)
     } else {
@@ -1163,7 +1092,7 @@ fn gather_snapshot_with_metrics(
 ) -> (Option<Snapshot>, Vec<String>) {
     let (verified, warnings) = gather_verified_snapshot(
         bd,
-        roster,
+        Some(roster),
         paths,
         state,
         only,
@@ -1171,7 +1100,14 @@ fn gather_snapshot_with_metrics(
         metrics,
         &mut None,
     );
-    (verified.map(|(snapshot, _)| snapshot), warnings)
+    (verified.map(|read| read.snapshot), warnings)
+}
+
+struct SnapshotRead {
+    snapshot: Snapshot,
+    token: HubGenerationToken,
+    roster: Config,
+    map: Arc<refresh::PrefixMap>,
 }
 
 /// [`gather_snapshot_with_metrics`], also returning the hub generation token
@@ -1182,31 +1118,16 @@ fn gather_snapshot_with_metrics(
 #[allow(clippy::too_many_arguments)]
 fn gather_verified_snapshot(
     bd: &impl BdClient,
-    roster: &Config,
+    roster: Option<&Config>,
     paths: &Paths,
     state: &RuntimeRefreshState,
     only: Option<&HashSet<PathBuf>>,
     status: StatusFilter,
     metrics: &mut PipelineMetrics,
     syncs: &mut Option<(SystemTime, Vec<RepoSync>)>,
-) -> (Option<(Snapshot, HubGenerationToken)>, Vec<String>) {
+) -> (Option<SnapshotRead>, Vec<String>) {
     let total_started = std::time::Instant::now();
     let mut warnings = Vec::new();
-
-    // Version gate: a bd whose schema hank cannot vouch for yields no snapshot.
-    let version_was_uncached = state.compatibility.get().is_none();
-    let version_started = std::time::Instant::now();
-    let compatibility = state.compatibility.get_or_init(|| match bd.version() {
-        Ok(version) => version_gate(&version).map_err(|message| sanitize(&message)),
-        Err(error) => Err(sanitize(&format!("bd version check failed: {error}"))),
-    });
-    metrics.version = version_started.elapsed();
-    metrics.calls.version = usize::from(version_was_uncached);
-    if let Err(message) = compatibility {
-        warnings.push(message.clone());
-        metrics.total = total_started.elapsed();
-        return (None, warnings);
-    }
 
     // Keep the in-process lock order consistent with reads: generation first,
     // then the cross-process lock. Hold both through reconciliation and fetch.
@@ -1214,134 +1135,117 @@ fn gather_verified_snapshot(
         .hub_access
         .write()
         .expect("hub generation state poisoned");
-    let lock = match refresh::acquire_hub_lock(paths) {
-        Ok(lock) => lock,
-        Err(RefreshError::AlreadyRefreshing) => {
-            warnings.push("another hank is refreshing this hub; keeping the current view".into());
-            metrics.total = total_started.elapsed();
-            return (None, warnings);
-        }
-        Err(error) => {
-            warnings.push(sanitize(&format!("refresh failed: {error}")));
-            metrics.total = total_started.elapsed();
-            return (None, warnings);
-        }
-    };
-    let reconcile_started = std::time::Instant::now();
-    match ensure_reconciled_locked(bd, paths, roster, &lock) {
-        Ok(reconcile_warnings) => {
-            warnings.extend(reconcile_warnings.iter().map(|warning| sanitize(warning)))
-        }
-        Err(e) => {
-            warnings.push(sanitize(&format!("hub error: {e}")));
-            metrics.reconcile = reconcile_started.elapsed();
-            metrics.total = total_started.elapsed();
-            return (None, warnings);
-        }
-    }
-    metrics.reconcile = reconcile_started.elapsed();
-
-    let hub = hub_dir(paths);
-    // Bind sync, marker publication, generation registration, and ready to one
-    // in-process write generation. Search takes the read side.
-    let previous = generation_state
-        .current_hub
-        .as_ref()
-        .map(|verified| verified.candidate.clone());
-    let synced = match refresh::run_scoped_observed_locked(
+    let mut progress = hub::RefreshProgress::default();
+    let result = hub::refresh_and_read(
         bd,
-        roster,
         paths,
-        previous.as_ref(),
-        only,
-        4,
-        &|repo| state.startup_watch.before_export(repo),
-        lock,
-    ) {
-        Ok(synced) => {
-            for repo_error in &synced.outcome().errors {
-                warnings.push(sanitize(&repo_error.to_string()));
+        hub::RefreshRequest {
+            roster,
+            previous: generation_state
+                .current_hub
+                .as_ref()
+                .map(|verified| (&verified.hub_token, &verified.candidate)),
+            only,
+            status,
+            check_compatibility: &mut || {
+                let uncached = state.compatibility.get().is_none();
+                let started = Instant::now();
+                let compatibility = state.compatibility.get_or_init(|| match bd.version() {
+                    Ok(version) => version_gate(&version).map_err(|message| sanitize(&message)),
+                    Err(error) => Err(sanitize(&format!("bd version check failed: {error}"))),
+                });
+                metrics.version = started.elapsed();
+                metrics.calls.version = usize::from(uncached);
+                compatibility.clone().map_err(CliError::VersionGate)
+            },
+            observe_roster: &|roster| state.watch_roster(paths, roster),
+            before_export: &|repo| state.startup_watch.before_export(repo),
+        },
+        &mut progress,
+    );
+    warnings.extend(progress.warnings.iter().map(|warning| sanitize(warning)));
+    metrics.reconcile = progress.reconcile;
+    metrics.ready = progress.read;
+    if let Some(outcome) = progress.outcome {
+        warnings.extend(outcome.warnings().iter().map(|warning| sanitize(warning)));
+        *syncs = Some((outcome.synced_at, repo_syncs(&outcome.repos)));
+        metrics.source_wall = outcome.metrics.source_wall;
+        metrics.sync = outcome.metrics.sync;
+        metrics.calls.export = outcome.metrics.export_calls;
+        metrics.calls.issue_prefix = outcome.metrics.issue_prefix_calls;
+        metrics.calls.repo_sync = 1;
+        metrics.sync_report = Some(outcome.sync_report);
+    }
+    metrics.total = total_started.elapsed();
+    let read = match result {
+        Ok(read) => read,
+        Err(error) => {
+            if progress.retired {
+                generation_state.current_hub = None;
             }
-            for collision in synced.outcome().prefix_map.collisions() {
-                warnings.push(sanitize(&format!(
-                    "id prefix `{}` is claimed by {} repos; its issues show as `{}`",
-                    collision.prefix,
-                    collision.repos.len(),
-                    snapshot::UNKNOWN_REPO,
-                )));
+            match &error {
+                CliError::VersionGate(message) => warnings.push(message.clone()),
+                CliError::Refresh(RefreshError::AlreadyRefreshing) => warnings
+                    .push("another hank is refreshing this hub; keeping the current view".into()),
+                CliError::Roster(message) => {
+                    state.diagnostics.record(
+                        "initial_refresh",
+                        serde_json::json!({"success": false, "error": "roster"}),
+                    );
+                    warnings.push(sanitize(message));
+                }
+                _ => warnings.push(sanitize(&format!("refresh failed: {error}"))),
             }
-            *syncs = Some((
-                synced.outcome().synced_at,
-                repo_syncs(&synced.outcome().repos),
-            ));
-            synced
-        }
-        Err(fatal) => {
-            warnings.push(sanitize(&format!("refresh failed: {fatal}")));
-            metrics.total = total_started.elapsed();
             return (None, warnings);
         }
     };
-    metrics.source_wall = synced.outcome().metrics.source_wall;
-    metrics.sync = synced.outcome().metrics.sync;
-    metrics.calls.export = synced.outcome().metrics.export_calls;
-    metrics.calls.issue_prefix = synced.outcome().metrics.issue_prefix_calls;
-    metrics.calls.repo_sync = 1;
-    metrics.sync_report = Some(synced.outcome().sync_report.clone());
-
-    let hub_token = HubGenerationToken::fresh();
-    if let Err(error) = refresh::publish_hub_generation(paths, &hub_token) {
-        generation_state.current_hub = None;
-        warnings.push(sanitize(&format!("refresh failed: {error}")));
-        metrics.total = total_started.elapsed();
-        return (None, warnings);
-    }
+    metrics.calls.ready = 1;
     generation_state.next_generation += 1;
     let generation = AttributionGeneration::new(generation_state.next_generation);
-    let verified = VerifiedAttribution {
+    let map = Arc::clone(&read.candidate.prefix_map);
+    state.register_map(generation, Arc::clone(&map));
+    generation_state.current_hub = Some(VerifiedAttribution {
         generation,
-        hub_token: hub_token.clone(),
-        candidate: synced.candidate().clone(),
-    };
-    state.register_map(generation, Arc::clone(&verified.candidate.prefix_map));
-    generation_state.current_hub = Some(verified);
-
-    let ready_started = std::time::Instant::now();
-    metrics.calls.ready = 1;
-    let result = match snapshot::read_issues(bd, &hub, status) {
+        hub_token: read.token.clone(),
+        candidate: read.candidate,
+    });
+    match read.issues {
         Ok(issues) => {
-            let mut snapshot = snapshot::attribute_with_generation(
-                issues,
-                &synced.outcome().prefix_map,
-                synced.outcome().synced_at,
-                generation,
-            );
+            let synced_at = read.synced_at;
+            let mut snapshot =
+                snapshot::attribute_with_generation(issues, &map, synced_at, generation);
             snapshot.status = status;
-            (Some((snapshot, hub_token)), warnings)
+            (
+                Some(SnapshotRead {
+                    snapshot,
+                    token: read.token,
+                    roster: read.roster,
+                    map,
+                }),
+                warnings,
+            )
         }
-        Err(e) => {
-            warnings.push(sanitize(&format!("reading {status} list failed: {e}")));
+        Err(error) => {
+            warnings.push(sanitize(&format!("reading {status} list failed: {error}")));
             (None, warnings)
         }
-    };
-    metrics.ready = ready_started.elapsed();
-    metrics.total = total_started.elapsed();
-    result
+    }
 }
 
+#[cfg(test)]
 fn ensure_reconciled_locked(
     bd: &impl BdClient,
     paths: &Paths,
     roster: &Config,
     lock: &refresh::HubLock,
 ) -> Result<Vec<String>, crate::hub::HubError> {
-    let before = reconcile_witness(paths, roster)?;
-    if before.is_satisfied() {
-        return Ok(before.warnings());
-    }
-
-    let status = ensure_hub_locked(bd, paths, roster, lock)?;
-    Ok(status.warnings)
+    hub::reconcile_locked(
+        bd,
+        paths,
+        roster,
+        lock,
+        hub::reconcile_witness(paths, roster)?,
+    )
 }
 
 /// The crossterm event producer: forward **raw** key presses until told to stop
@@ -2697,6 +2601,66 @@ mod tests {
     }
 
     #[test]
+    fn watcher_refresh_reexports_all_repos_after_another_session_syncs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::with_base(tmp.path());
+        let ra = seed_repo(tmp.path(), "ra", "ra");
+        let rb = seed_repo(tmp.path(), "rb", "rb");
+        let config = roster(&[&ra, &rb]);
+        let bd = FakeBdClient::new()
+            .with_ready(vec![issue("ra-1", 1, "a"), issue("rb-1", 1, "b")])
+            .with_export_content(&ra, b"{\"id\":\"ra-1\"}\n".to_vec())
+            .with_export_content(&rb, b"{\"id\":\"rb-1\"}\n".to_vec());
+        let watcher = RuntimeRefreshState::default();
+        let other = RuntimeRefreshState::default();
+        for state in [&watcher, &other] {
+            assert!(
+                gather_snapshot_with_state(&bd, &config, &paths, state)
+                    .0
+                    .is_some()
+            );
+        }
+
+        let mut metrics = PipelineMetrics::default();
+        let scope = HashSet::from([refresh::normalize_path(&ra)]);
+        let result = gather_snapshot_with_metrics(
+            &bd,
+            &config,
+            &paths,
+            &watcher,
+            Some(&scope),
+            &mut metrics,
+        );
+        assert!(result.0.is_some(), "{:?}", result.1);
+        assert_eq!(metrics.calls.export, 2);
+    }
+
+    #[test]
+    fn reset_wins_over_a_late_cache_publication() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::with_base(tmp.path());
+        let repo = seed_repo(tmp.path(), "repo", "ra");
+        let config = roster(&[&repo]);
+        let bd = FakeBdClient::new().with_ready(vec![issue("ra-1", 1, "ready")]);
+        let (read, warnings) = gather_verified_snapshot(
+            &bd,
+            Some(&config),
+            &paths,
+            &RuntimeRefreshState::default(),
+            None,
+            StatusFilter::Ready,
+            &mut PipelineMetrics::default(),
+            &mut None,
+        );
+        let read = read.unwrap_or_else(|| panic!("{warnings:?}"));
+
+        crate::cli::run_reset(&paths, &mut io::sink()).unwrap();
+        hub::save_snapshot(&paths, &read.snapshot, &read.roster, &read.map, &read.token).unwrap();
+
+        assert!(!paths.cache_file().exists());
+    }
+
+    #[test]
     fn missing_repo_becoming_present_invalidates_reconcile_witness() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::with_base(tmp.path());
@@ -3031,12 +2995,21 @@ mod tests {
             .rows[0]
             .attribution_generation
             .unwrap();
+        let reader = RuntimeRefreshState::default();
+        assert!(
+            gather_snapshot_with_state(&first_bd, &config, &paths, &reader)
+                .0
+                .is_some()
+        );
         let marker = hub_dir(&paths).join(".hank-generation");
-        fs::remove_file(&marker).unwrap();
-        fs::create_dir(&marker).unwrap();
-
-        let second_bd =
-            FakeBdClient::new().with_export_content(&repo, b"{\"id\":\"ra-1\"}\n".to_vec());
+        let second_bd = FakeBdClient::new()
+            .with_export_content(&repo, b"{\"id\":\"ra-1\"}\n".to_vec())
+            .with_call_hook(move |call| {
+                if matches!(call, crate::bd::Call::RepoSync(_)) {
+                    assert!(!marker.exists(), "retire before mutating the hub");
+                    fs::create_dir(&marker).unwrap();
+                }
+            });
         let (snapshot, warnings) = gather_snapshot_with_state(&second_bd, &config, &paths, &state);
 
         assert!(snapshot.is_none());
@@ -3047,10 +3020,20 @@ mod tests {
         );
         assert!(state.hub_access.read().unwrap().current_hub.is_none());
         assert!(state.map_for(old_generation).is_some());
+        fs::remove_dir(hub_dir(&paths).join(".hank-generation")).unwrap();
+        let error = search_after_completed_refresh(&first_bd, &paths, "found", &reader)
+            .expect_err("the other session must reject its retired generation");
+        assert!(error.contains("refresh required"), "{error}");
+        assert!(
+            !first_bd
+                .calls()
+                .iter()
+                .any(|call| matches!(call, crate::bd::Call::Search(..)))
+        );
     }
 
     #[test]
-    fn sync_failure_preserves_current_hub_generation() {
+    fn sync_failure_retires_current_hub_generation_and_keeps_old_map() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::with_base(tmp.path());
         let repo = seed_repo(tmp.path(), "repo", "ra");
@@ -3074,17 +3057,9 @@ mod tests {
                 .0
                 .is_none()
         );
-        assert_eq!(
-            state
-                .hub_access
-                .read()
-                .unwrap()
-                .current_hub
-                .as_ref()
-                .unwrap()
-                .generation,
-            old_generation
-        );
+        assert!(state.hub_access.read().unwrap().current_hub.is_none());
+        assert!(refresh::read_hub_generation(&paths).unwrap().is_none());
+        assert!(state.map_for(old_generation).is_some());
     }
 
     #[test]

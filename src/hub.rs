@@ -15,12 +15,19 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::Deserialize;
 
-use crate::bd::{BdClient, BdError};
+use crate::bd::{BdClient, BdError, Issue};
+use crate::cache;
+use crate::cli::{CliError, load_roster, sanitize};
 use crate::config::{Config, Paths};
-use crate::refresh::{HubLock, RefreshError, acquire_hub_lock};
+use crate::refresh::{
+    self, AttributionCandidate, HubGenerationToken, HubLock, RefreshError, RefreshOutcome,
+    acquire_hub_lock, publish_hub_generation, read_hub_generation, retire_hub_generation,
+};
+use crate::snapshot::{self, StatusFilter};
 
 /// The bd prefix used for the hub workspace.
 const HUB_PREFIX: &str = "hub";
@@ -126,6 +133,159 @@ pub fn hub_dir(paths: &Paths) -> PathBuf {
     paths.data_dir().join("hub")
 }
 
+/// Inputs shared by headless snapshot and the TUI. An injected roster is
+/// supported by the library entry point. Production reads the committed file.
+pub(crate) struct RefreshRequest<'a> {
+    pub roster: Option<&'a Config>,
+    pub previous: Option<(&'a HubGenerationToken, &'a AttributionCandidate)>,
+    pub only: Option<&'a HashSet<PathBuf>>,
+    pub status: StatusFilter,
+    pub check_compatibility: &'a mut dyn FnMut() -> Result<(), CliError>,
+    pub observe_roster: &'a dyn Fn(&Config),
+    pub before_export: &'a (dyn Fn(&Path) + Sync),
+}
+
+#[derive(Default)]
+pub(crate) struct RefreshProgress {
+    pub warnings: Vec<String>,
+    pub retired: bool,
+    pub reconcile: Duration,
+    pub read: Duration,
+    pub outcome: Option<RefreshOutcome>,
+}
+
+pub(crate) struct RefreshedHub {
+    pub token: HubGenerationToken,
+    pub candidate: AttributionCandidate,
+    pub roster: Config,
+    pub synced_at: SystemTime,
+    pub issues: Result<Vec<Issue>, BdError>,
+}
+
+/// Serialize the entire refresh, including reading issues against the
+/// attribution produced by that sync.
+pub(crate) fn refresh_and_read(
+    bd: &impl BdClient,
+    paths: &Paths,
+    request: RefreshRequest<'_>,
+    progress: &mut RefreshProgress,
+) -> Result<RefreshedHub, CliError> {
+    let lock = acquire_hub_lock(paths)?;
+    let roster = match request.roster {
+        Some(roster) => roster.clone(),
+        None => load_roster(paths).map_err(|error| {
+            CliError::Roster(format!(
+                "couldn't read the roster: {error}; keeping the current view"
+            ))
+        })?,
+    };
+    (request.check_compatibility)()?;
+    (request.observe_roster)(&roster);
+    let previous = match request.previous {
+        Some((token, candidate)) if generation_matches(paths, token)? => Some(candidate),
+        _ => None,
+    };
+    let started = Instant::now();
+    let witness = reconcile_witness(paths, &roster)?;
+    retire_hub_generation(paths)?;
+    progress.retired = true;
+    progress.warnings = reconcile_locked(bd, paths, &roster, &lock, witness)?;
+    progress.reconcile = started.elapsed();
+    let synced = refresh::run_scoped_observed_locked(
+        bd,
+        &roster,
+        paths,
+        previous,
+        request.only,
+        4,
+        request.before_export,
+        lock,
+    )?;
+    let token = HubGenerationToken::fresh();
+    let candidate = synced.candidate().clone();
+    let published = publish_hub_generation(paths, &token);
+    let read = Instant::now();
+    let issues = published.map(|()| snapshot::read_issues(bd, &hub_dir(paths), request.status));
+    progress.read = read.elapsed();
+    let synced_at = synced.outcome().synced_at;
+    progress.outcome = Some(synced.into_outcome());
+    Ok(RefreshedHub {
+        token,
+        candidate,
+        roster,
+        synced_at,
+        issues: issues?,
+    })
+}
+
+pub(crate) fn reconcile_locked(
+    bd: &impl BdClient,
+    paths: &Paths,
+    roster: &Config,
+    lock: &HubLock,
+    witness: ReconcileWitness,
+) -> Result<Vec<String>, HubError> {
+    if witness.is_satisfied() {
+        return Ok(witness.warnings());
+    }
+    Ok(ensure_hub_locked(bd, paths, roster, lock)?.warnings)
+}
+
+pub(crate) fn generation_matches(
+    paths: &Paths,
+    token: &HubGenerationToken,
+) -> Result<bool, RefreshError> {
+    Ok(read_hub_generation(paths)?.as_ref() == Some(token))
+}
+
+/// Read a selected issue under the lock, including before verification.
+pub(crate) fn read_locked<T>(
+    paths: &Paths,
+    read: impl FnOnce(&Path) -> Result<T, BdError>,
+) -> Result<T, String> {
+    let hub = hub_dir(paths);
+    let _lock = acquire_hub_lock(paths).map_err(|error| match error {
+        RefreshError::AlreadyRefreshing => {
+            "unavailable while another hank is refreshing; retry shortly".into()
+        }
+        error => error.to_string(),
+    })?;
+    read(&hub).map_err(|error| error.to_string())
+}
+
+/// Verify that the attribution still describes this hub before querying it.
+pub(crate) fn read_verified<T>(
+    paths: &Paths,
+    token: &HubGenerationToken,
+    action: &str,
+    read: impl FnOnce(&Path) -> Result<T, BdError>,
+) -> Result<T, String> {
+    let _lock = acquire_hub_lock(paths).map_err(|error| match error {
+        RefreshError::AlreadyRefreshing => {
+            format!("{action} unavailable while another hank is refreshing; retry shortly")
+        }
+        error => sanitize(&format!("{action} failed: {error}")),
+    })?;
+    if !generation_matches(paths, token)
+        .map_err(|error| sanitize(&format!("{action} failed: {error}")))?
+    {
+        return Err("hub changed in another hank process; refresh required".into());
+    }
+    read(&hub_dir(paths)).map_err(|error| sanitize(&format!("{action} failed: {error}")))
+}
+
+pub(crate) fn save_snapshot(
+    paths: &Paths,
+    snapshot: &snapshot::Snapshot,
+    roster: &Config,
+    map: &refresh::PrefixMap,
+    token: &HubGenerationToken,
+) -> std::io::Result<()> {
+    cache::save_if_with_sources(paths.cache_file(), snapshot, roster, Some(map), || {
+        generation_matches(paths, token).unwrap_or(false)
+    })
+}
+
 /// Observe both the desired roster and the hub's actual initialized roster.
 pub fn reconcile_witness(paths: &Paths, roster: &Config) -> Result<ReconcileWitness, HubError> {
     let mut desired = Vec::new();
@@ -177,7 +337,13 @@ pub fn ensure_hub(
     roster: &Config,
 ) -> Result<HubStatus, HubError> {
     let lock = acquire_hub_lock(paths)?;
-    ensure_hub_locked(bd, paths, roster, &lock)
+    let witness = reconcile_witness(paths, roster)?;
+    if !witness.is_satisfied() {
+        retire_hub_generation(paths)?;
+    }
+    Ok(HubStatus {
+        warnings: reconcile_locked(bd, paths, roster, &lock, witness)?,
+    })
 }
 
 /// Reconcile while a caller retains the same lock through sync and reads.
@@ -249,32 +415,54 @@ pub fn tracked_repos_matching(
 /// also deletes the issues the hub hydrated from it. Returns the resolved paths
 /// removed (empty when the hub is not initialized or tracks no match).
 ///
-/// The caller must hold the hub lock: this mutates the hub a concurrent refresh
-/// would otherwise be syncing.
+/// Declines when another process holds the lifecycle lock.
 pub fn prune_repos(
     bd: &impl BdClient,
     paths: &Paths,
     matches: impl Fn(&Path) -> bool,
 ) -> Result<Vec<PathBuf>, HubError> {
-    let hub = hub_dir(paths);
-    let mut removed = Vec::new();
-    for (stored, resolved) in tracked_repos_matching(paths, matches)? {
-        bd.repo_remove(&hub, &stored)?;
-        removed.push(resolved);
+    let _lock = acquire_hub_lock(paths)?;
+    let targets = tracked_repos_matching(paths, matches)?;
+    if targets.is_empty() {
+        return Ok(Vec::new());
     }
+    retire_hub_generation(paths)?;
+    let hub = hub_dir(paths);
+    let removed = targets
+        .into_iter()
+        .map(|(stored, resolved)| {
+            bd.repo_remove(&hub, &stored)?;
+            Ok(resolved)
+        })
+        .collect::<Result<Vec<_>, BdError>>();
+    // A previous removal may have succeeded even if a later one failed.
+    let cleared = clear_snapshot(paths);
+    let removed = removed?;
+    cleared?;
     Ok(removed)
+}
+
+fn clear_snapshot(paths: &Paths) -> Result<(), HubError> {
+    cache::clear(paths.cache_file()).map_err(|source| HubError::Io {
+        path: paths.cache_file().to_path_buf(),
+        source,
+    })
 }
 
 /// Delete the hub directory, but only after proving it is inside the data dir.
 ///
 /// A no-op (still `Ok`) when the hub does not exist.
 pub fn reset(paths: &Paths) -> Result<(), HubError> {
+    reset_lifecycle(paths).map(|_| ())
+}
+
+/// Reset while the caller retains the lock through clearing derived caches.
+pub(crate) fn reset_lifecycle(paths: &Paths) -> Result<bool, HubError> {
     let lock = acquire_hub_lock(paths)?;
     reset_locked(paths, &lock)
 }
 
-/// Reset while the caller retains the lock through clearing derived caches.
-pub(crate) fn reset_locked(paths: &Paths, _lock: &HubLock) -> Result<(), HubError> {
+fn reset_locked(paths: &Paths, _lock: &HubLock) -> Result<bool, HubError> {
     let hub = hub_dir(paths);
     ensure_within(paths.data_dir(), &hub)?;
     // `symlink_metadata` does not follow symlinks, so a *dangling* symlink at the
@@ -283,12 +471,16 @@ pub(crate) fn reset_locked(paths: &Paths, _lock: &HubLock) -> Result<(), HubErro
     // `ensure_hub` from recreating the directory.
     let meta = match fs::symlink_metadata(&hub) {
         Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            clear_snapshot(paths)?;
+            return Ok(false);
+        }
         Err(source) => return Err(HubError::Io { path: hub, source }),
     };
     // Remove a real directory recursively; unlink a symlink (removing the link,
     // never its target) or a stray file squatting the path.
     let result = if meta.is_dir() {
+        retire_hub_generation(paths)?;
         fs::remove_dir_all(&hub)
     } else {
         fs::remove_file(&hub)
@@ -297,7 +489,8 @@ pub(crate) fn reset_locked(paths: &Paths, _lock: &HubLock) -> Result<(), HubErro
         path: hub.clone(),
         source,
     })?;
-    Ok(())
+    clear_snapshot(paths)?;
+    Ok(true)
 }
 
 /// The hub's registered additional repos, read from `<hub>/.beads/config.yaml`

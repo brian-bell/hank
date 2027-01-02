@@ -13,10 +13,9 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::bd::{BdClient, BdError, BdVersion};
-use crate::cache;
 use crate::config::{Config, Paths, RepoEntry};
 use crate::hub::{self, HubError, hub_dir};
-use crate::refresh::{self, RefreshError};
+use crate::refresh::RefreshError;
 use crate::snapshot::{self, Row, StatusFilter};
 
 /// The minimum bd the version gate accepts.
@@ -135,50 +134,57 @@ pub fn run_snapshot(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> Result<(), CliError> {
-    // The gate protects the whole data-reading path: reject a bd whose schema
-    // hank's `--json` parsing was not written against, before touching the hub.
+    snapshot_for_roster(Some(roster), bd, paths, status, json, out, err)
+}
+
+pub fn run_committed_snapshot(
+    bd: &impl BdClient,
+    paths: &Paths,
+    status: StatusFilter,
+    json: bool,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<(), CliError> {
+    snapshot_for_roster(None, bd, paths, status, json, out, err)
+}
+
+fn snapshot_for_roster(
+    roster: Option<&Config>,
+    bd: &impl BdClient,
+    paths: &Paths,
+    status: StatusFilter,
+    json: bool,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<(), CliError> {
     version_gate(&bd.version()?).map_err(CliError::VersionGate)?;
-
-    let lock = refresh::acquire_hub_lock(paths)?;
-    let hub_status = hub::ensure_hub_locked(bd, paths, roster, &lock)?;
-    for warning in &hub_status.warnings {
-        // Warnings embed config/repo-derived text (paths, bd stderr, prefixes)
-        // and go to a terminal, so sanitize them like rows and doctor output.
-        writeln!(err, "warning: {}", sanitize(warning))?;
-    }
-
-    let hub = hub_dir(paths);
-    let synced =
-        refresh::run_scoped_observed_locked(bd, roster, paths, None, None, 4, &|_| {}, lock)?;
-    // Per-repo failures and prefix collisions are surfaced but never fatal
-    // — the hub still synced whatever exported cleanly.
-    let mut refresh_warnings = synced
-        .outcome()
-        .errors
-        .iter()
-        .map(|repo_error| sanitize(&repo_error.to_string()))
-        .collect::<Vec<_>>();
-    for collision in synced.outcome().prefix_map.collisions() {
-        refresh_warnings.push(format!(
-            "id prefix `{}` is claimed by {} repos; its issues show as `{}`",
-            sanitize(&collision.prefix),
-            collision.repos.len(),
-            snapshot::UNKNOWN_REPO,
-        ));
-    }
-    refresh::publish_hub_generation(paths, &refresh::HubGenerationToken::fresh())?;
-    let snapshot = snapshot::fetch(
+    let mut progress = hub::RefreshProgress::default();
+    let result = hub::refresh_and_read(
         bd,
-        &hub,
-        &synced.outcome().prefix_map,
-        synced.outcome().synced_at,
-        status,
-    )?;
-    drop(synced);
-
-    for warning in refresh_warnings {
-        writeln!(err, "warning: {warning}")?;
+        paths,
+        hub::RefreshRequest {
+            roster,
+            previous: None,
+            only: None,
+            status,
+            check_compatibility: &mut || Ok(()),
+            observe_roster: &|_| {},
+            before_export: &|_| {},
+        },
+        &mut progress,
+    );
+    for warning in progress.warnings {
+        writeln!(err, "warning: {}", sanitize(&warning))?;
     }
+    if let Some(outcome) = &progress.outcome {
+        for warning in outcome.warnings() {
+            writeln!(err, "warning: {}", sanitize(&warning))?;
+        }
+    }
+    let read = result?;
+    let outcome = progress.outcome.expect("a hub read follows a sync");
+    let mut snapshot = snapshot::attribute(read.issues?, &outcome.prefix_map, outcome.synced_at);
+    snapshot.status = status;
 
     if json {
         serde_json::to_writer_pretty(&mut *out, &snapshot)
@@ -306,16 +312,13 @@ pub fn load_roster(paths: &Paths) -> Result<Config, CliError> {
 ///
 /// Also clears the on-disk snapshot cache: a reset discards the hub's state,
 /// and a cache left behind would otherwise let the very next launch paint
-/// rows from the just-discarded hub for up to [`cache::MAX_AGE`].
+/// rows from the just-discarded hub for up to [`crate::cache::MAX_AGE`].
 pub fn run_reset(paths: &Paths, out: &mut impl Write) -> Result<(), CliError> {
-    let lock = refresh::acquire_hub_lock(paths)?;
     let hub = hub_dir(paths);
-    // Mirror `hub::reset`'s own `symlink_metadata` test rather than `Path::exists`:
-    // exists() follows symlinks and reports false for a dangling hub symlink that
-    // reset nonetheless removes, which would misreport it as "nothing to remove".
-    let existed = std::fs::symlink_metadata(&hub).is_ok();
-    hub::reset_locked(paths, &lock)?;
-    cache::clear(paths.cache_file())?;
+    let existed = match hub::reset_lifecycle(paths) {
+        Err(HubError::Lock(error)) => return Err(error.into()),
+        result => result?,
+    };
     if existed {
         writeln!(out, "hub reset: removed {}", hub.display())?;
     } else {
@@ -499,22 +502,16 @@ fn prune_hub(
     if hub::tracked_repos_matching(paths, &matches)?.is_empty() {
         return Ok(());
     }
-    let Some(_lock) = refresh::HubLock::try_acquire(&hub_dir(paths))? else {
-        writeln!(
-            out,
-            "note: another hank is refreshing the hub; re-run this command to drop the repo from the hub",
-        )?;
-        return Ok(());
+    let pruned = match hub::prune_repos(bd, paths, &matches) {
+        Err(HubError::Lock(RefreshError::AlreadyRefreshing)) => {
+            writeln!(
+                out,
+                "note: another hank is refreshing the hub; re-run this command to drop the repo from the hub",
+            )?;
+            return Ok(());
+        }
+        result => result?,
     };
-    let pruned = hub::prune_repos(bd, paths, &matches)?;
-    if pruned.is_empty() {
-        return Ok(());
-    }
-    // The hub's contents changed: retire the published generation so a running TUI
-    // re-verifies before searching, and drop the snapshot cache so the next launch
-    // never paints the removed repo's rows.
-    refresh::publish_hub_generation(paths, &refresh::HubGenerationToken::fresh())?;
-    cache::clear(paths.cache_file())?;
     for repo in pruned {
         writeln!(
             out,

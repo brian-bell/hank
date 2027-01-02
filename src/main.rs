@@ -150,8 +150,7 @@ fn run() -> Result<(), CliError> {
     // Only `snapshot` treats a malformed config as fatal.
     match cli.command {
         Some(Command::Snapshot { status, json }) => {
-            let roster = cli::load_roster(&paths)?;
-            cli::run_snapshot(&roster, &bd, &paths, status, json, &mut stdout, &mut stderr)
+            cli::run_committed_snapshot(&bd, &paths, status, json, &mut stdout, &mut stderr)
         }
         Some(Command::Reset) => cli::run_reset(&paths, &mut stdout),
         Some(Command::Doctor) => cli::run_doctor(&bd, &paths, &mut stdout),
