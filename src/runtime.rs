@@ -9,7 +9,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{self, Stdout, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::thread;
@@ -74,6 +74,8 @@ pub struct OperationCounts {
 pub(crate) struct RuntimeRefreshState {
     compatibility: OnceLock<Result<(), String>>,
     hub_access: RwLock<HubGenerationState>,
+    // Detail tokens start at one. Zero means there is no pending detail pane.
+    pending_detail: AtomicU64,
     maps: Mutex<HashMap<AttributionGeneration, Arc<refresh::PrefixMap>>>,
     /// The `--watch` watcher, if live refresh is on. Each refresh hands it the
     /// roster it reloaded, so a repo added mid-session gets a follower too.
@@ -209,6 +211,13 @@ struct HubGenerationState {
 }
 
 impl RuntimeRefreshState {
+    // Serialize local hub workers before they attempt the cross-process lock.
+    fn lock_hub_worker(&self) -> std::sync::RwLockWriteGuard<'_, HubGenerationState> {
+        self.hub_access
+            .write()
+            .expect("hub generation state poisoned")
+    }
+
     fn map_for(&self, generation: AttributionGeneration) -> Option<Arc<refresh::PrefixMap>> {
         self.maps
             .lock()
@@ -421,6 +430,7 @@ fn event_loop(
         paths,
         refresh_state,
     );
+    refresh_state.pending_detail.store(0, Ordering::Relaxed);
     stop.store(true, Ordering::SeqCst);
     if let Some(watcher) = refresh_state.watcher.get() {
         watcher.stop();
@@ -492,7 +502,11 @@ fn ui_loop(
                 };
                 if let Some(msg) = msg {
                     refreshed = matches!(&msg, Msg::RefreshCompleted { snapshot: Some(snapshot), .. } if snapshot.status == app.status());
-                    for effect in app.reduce(msg) {
+                    let effects = app.reduce(msg);
+                    refresh_state
+                        .pending_detail
+                        .store(app.pending_detail_token().unwrap_or(0), Ordering::Relaxed);
+                    for effect in effects {
                         execute_effect(effect, tx, worker_handles, paths, refresh_state);
                     }
                     refresh_state.prune(&app.attribution_generations());
@@ -536,7 +550,9 @@ fn execute_effect(
         Effect::LoadStatus { status, token } => {
             spawn_status_load(tx, paths, status, token, Arc::clone(refresh_state))
         }
-        Effect::FetchDetail { id, token } => spawn_detail(tx, paths, id, token),
+        Effect::FetchDetail { id, token } => {
+            spawn_detail(tx, paths, id, token, Arc::clone(refresh_state))
+        }
         Effect::Search { query, token } => {
             spawn_search(tx, paths, query, token, Arc::clone(refresh_state))
         }
@@ -548,7 +564,15 @@ fn execute_effect(
             let map = row
                 .attribution_generation
                 .and_then(|generation| refresh_state.map_for(generation));
-            spawn_copy(tx, paths, *row, markdown, token, map)
+            spawn_copy(
+                tx,
+                paths,
+                *row,
+                markdown,
+                token,
+                map,
+                Arc::clone(refresh_state),
+            )
         }
         // Not a worker: write the OSC 52 escape here, on the UI thread that owns
         // the tty, so it can never interleave with a ratatui draw. Returns without
@@ -613,14 +637,8 @@ fn spawn_refresh(
     thread::spawn(move || reloading_refresh_worker(&BdCli::new(), paths, tx, state, scope, status))
 }
 
-/// The TUI's refresh body: re-read the roster from `config.toml`, then run
-/// [`refresh_worker_with_state`] against it. Reloading per refresh means a
-/// `hank repos add`/`remove` (or a `hank reset`) run in another terminal is
-/// honored by an already-open TUI, instead of its launch roster re-adding a
-/// removed repo to the hub. The reloaded roster also drives export, prefix
-/// attribution (so search, copy, and the repo picker follow it), and the cache
-/// key, and with `--watch` the watcher picks up any repo it doesn't follow yet.
-/// An unreadable roster keeps the current view: one warning, no bd call.
+/// Reload the roster inside the hub transaction so a queued refresh sees
+/// roster edits and prunes that completed while it was waiting.
 fn reloading_refresh_worker(
     bd: &impl BdClient,
     paths: Paths,
@@ -806,14 +824,15 @@ fn spawn_detail(
     paths: &Paths,
     id: String,
     token: u64,
+    state: Arc<RuntimeRefreshState>,
 ) -> thread::JoinHandle<()> {
     let tx = tx.clone();
     let paths = paths.clone();
-    thread::spawn(move || detail_worker(BdCli::new(), paths, id, token, tx))
+    thread::spawn(move || detail_worker(BdCli::new(), paths, id, token, tx, &state))
 }
 
-/// The detail worker body: fetch one issue's detail and send exactly one
-/// [`Msg::DetailReady`] echoing `token` (so a superseded response can be dropped).
+/// Fetch detail if the pane still needs this request after the hub becomes
+/// available. Echo the token so the reducer can discard a late response.
 /// Owned args so it moves cleanly into a thread; unit-tested directly with a
 /// [`crate::bd::FakeBdClient`] and a channel.
 pub(crate) fn detail_worker(
@@ -822,15 +841,21 @@ pub(crate) fn detail_worker(
     id: String,
     token: u64,
     tx: Sender<Incoming>,
+    state: &RuntimeRefreshState,
 ) {
-    let detail = gather_detail(&bd, &paths, &id);
+    let detail = {
+        let _worker = state.lock_hub_worker();
+        if state.pending_detail.load(Ordering::Relaxed) != token {
+            return;
+        }
+        gather_detail(&bd, &paths, &id)
+    };
     let _ = tx.send(Msg::DetailReady { token, detail }.into());
 }
 
-/// Run `bd show <id>` against the hub while holding the lifecycle lock. A
-/// [`BdError`] or a busy lock becomes a pre-formatted, [`sanitize`]d pane
-/// message. No version gate, generation check, or `ensure_hub`: cached rows
-/// are openable before the first refresh publishes a verified hub.
+/// Run `bd show <id>` against the hub while holding the lifecycle read lock.
+/// Cached rows can be opened before the first verified refresh. Errors become
+/// sanitized messages for the pane.
 pub(crate) fn gather_detail(bd: &impl BdClient, paths: &Paths, id: &str) -> Result<String, String> {
     hub::read_locked(paths, |hub| bd.show(hub, id))
         .map_err(|error| sanitize(&format!("couldn't load {id}: {error}")))
@@ -918,10 +943,7 @@ fn with_verified_hub<T>(
     action: &str,
     read: impl FnOnce(&Path) -> Result<T, BdError>,
 ) -> Result<(T, VerifiedAttribution), String> {
-    let generation_state = state
-        .hub_access
-        .read()
-        .expect("hub generation state poisoned");
+    let generation_state = state.lock_hub_worker();
     let verified = generation_state
         .current_hub
         .clone()
@@ -997,11 +1019,13 @@ fn spawn_copy(
     markdown: bool,
     token: u64,
     map: Option<Arc<refresh::PrefixMap>>,
+    state: Arc<RuntimeRefreshState>,
 ) -> thread::JoinHandle<()> {
     let tx = tx.clone();
     let paths = paths.clone();
     thread::spawn(move || {
-        let (payload, summary) = build_copy_with_map(&BdCli::new(), &paths, &row, markdown, map);
+        let (payload, summary) =
+            build_copy_with_map(&BdCli::new(), &paths, &row, markdown, map, &state);
         let _ = tx.send(
             Msg::Copied {
                 token,
@@ -1019,8 +1043,10 @@ fn build_copy_with_map(
     row: &Row,
     markdown: bool,
     map: Option<Arc<refresh::PrefixMap>>,
+    state: &RuntimeRefreshState,
 ) -> (String, String) {
     let payload = if markdown {
+        let _worker = state.lock_hub_worker();
         // Lock failure and `bd show` failure both keep the cached row.
         let issue = hub::read_locked(paths, |hub| bd.show_issue(hub, &row.issue.id))
             .unwrap_or_else(|_| row.issue.clone());
@@ -1131,10 +1157,7 @@ fn gather_verified_snapshot(
 
     // Keep the in-process lock order consistent with reads: generation first,
     // then the cross-process lock. Hold both through reconciliation and fetch.
-    let mut generation_state = state
-        .hub_access
-        .write()
-        .expect("hub generation state poisoned");
+    let mut generation_state = state.lock_hub_worker();
     let mut progress = hub::RefreshProgress::default();
     let result = hub::refresh_and_read(
         bd,
@@ -1807,6 +1830,44 @@ mod tests {
     }
 
     #[test]
+    fn queued_refresh_reads_the_roster_after_waiting_for_the_hub() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::with_base(tmp.path());
+        let repo = seed_repo(tmp.path(), "ra", "ra");
+        roster(&[&repo]).save(paths.config_file()).unwrap();
+        let state = Arc::new(RuntimeRefreshState::default());
+        let held = state.lock_hub_worker();
+        let worker_state = Arc::clone(&state);
+        let worker_paths = paths.clone();
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let bd = FakeBdClient::new();
+            reloading_refresh_worker(
+                &bd,
+                worker_paths,
+                tx,
+                worker_state,
+                RefreshScope::Full,
+                StatusFilter::Ready,
+            );
+            bd.calls()
+        });
+
+        assert_eq!(recv_msg(&rx), Msg::RefreshStarted);
+        Config::default().save(paths.config_file()).unwrap();
+        drop(held);
+
+        assert!(matches!(
+            recv_msg(&rx),
+            Msg::RefreshCompleted {
+                snapshot: Some(_),
+                ..
+            }
+        ));
+        assert!(repo_adds(&worker.join().unwrap()).is_empty());
+    }
+
+    #[test]
     fn refresh_rereads_the_roster_so_a_removed_repo_stays_removed() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::with_base(tmp.path());
@@ -2235,13 +2296,46 @@ mod tests {
     }
 
     #[test]
+    fn detail_worker_skips_request_superseded_while_hub_is_busy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::with_base(tmp.path());
+        let state = RuntimeRefreshState::default();
+        let held = state.lock_hub_worker();
+        state.pending_detail.store(1, Ordering::Relaxed);
+        let bd = FakeBdClient::new().with_call_hook(|call| panic!("unexpected bd call: {call:?}"));
+        let (tx, rx) = mpsc::channel();
+
+        thread::scope(|scope| {
+            scope.spawn(|| detail_worker(bd, paths, "ra-1".into(), 1, tx, &state));
+            state.pending_detail.store(2, Ordering::Relaxed);
+            drop(held);
+        });
+
+        assert!(rx.recv().is_err());
+    }
+
+    #[test]
     fn detail_worker_sends_ready_for_id() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::with_base(tmp.path());
-        let bd = FakeBdClient::new().with_show(detail());
+        let state = Arc::new(RuntimeRefreshState::default());
+        state.pending_detail.store(7, Ordering::Relaxed);
+        let read_state = Arc::clone(&state);
+        let reset_paths = paths.clone();
+        let bd = FakeBdClient::new()
+            .with_show(detail())
+            .with_call_hook(move |call| {
+                if matches!(call, crate::bd::Call::Show(..)) {
+                    assert!(read_state.hub_access.try_read().is_err());
+                    assert!(matches!(
+                        crate::cli::run_reset(&reset_paths, &mut io::sink()),
+                        Err(CliError::Refresh(RefreshError::AlreadyRefreshing))
+                    ));
+                }
+            });
         let (tx, rx) = mpsc::channel();
 
-        let handle = thread::spawn(move || detail_worker(bd, paths, "ra-1".into(), 7, tx));
+        let handle = thread::spawn(move || detail_worker(bd, paths, "ra-1".into(), 7, tx, &state));
 
         match recv_msg(&rx) {
             Msg::DetailReady { token, detail } => {
@@ -2263,7 +2357,9 @@ mod tests {
         let bd = FakeBdClient::new().with_show_err(bd_err());
         let (tx, rx) = mpsc::channel();
 
-        let handle = thread::spawn(move || detail_worker(bd, paths, "ra-1".into(), 1, tx));
+        let state = RuntimeRefreshState::default();
+        state.pending_detail.store(1, Ordering::Relaxed);
+        let handle = thread::spawn(move || detail_worker(bd, paths, "ra-1".into(), 1, tx, &state));
 
         match recv_msg(&rx) {
             Msg::DetailReady { token, detail } => {
@@ -2854,9 +2950,10 @@ mod tests {
             .filter(|call| matches!(call, crate::bd::Call::IssuePrefix(_)))
             .count();
 
-        let rows = search_after_completed_refresh(&bd, &paths, "found", &state)
+        let _other_reader = HubLock::try_acquire_read(&hub_dir(&paths))
             .unwrap()
-            .0;
+            .unwrap();
+        let (rows, _, _) = gather_search_with_state(&bd, &paths, "found", &state).unwrap();
 
         assert_eq!(rows[0].attribution_generation, Some(generation));
         assert_eq!(
@@ -2898,8 +2995,14 @@ mod tests {
         let old_map = state
             .map_for(old_row.attribution_generation.unwrap())
             .expect("old visible generation retained");
-        let (payload, _) =
-            build_copy_with_map(&FakeBdClient::new(), &paths, &old_row, false, Some(old_map));
+        let (payload, _) = build_copy_with_map(
+            &FakeBdClient::new(),
+            &paths,
+            &old_row,
+            false,
+            Some(old_map),
+            &RuntimeRefreshState::default(),
+        );
 
         assert_eq!(payload, format!("cd {} && bd show old-1", repo.display()));
     }
@@ -2925,8 +3028,14 @@ mod tests {
             .expect("visible generation retained");
         fs::remove_dir_all(&repo).unwrap();
 
-        let (payload, _) =
-            build_copy_with_map(&FakeBdClient::new(), &paths, &row, false, Some(map));
+        let (payload, _) = build_copy_with_map(
+            &FakeBdClient::new(),
+            &paths,
+            &row,
+            false,
+            Some(map),
+            &RuntimeRefreshState::default(),
+        );
 
         assert_eq!(
             payload,
@@ -3155,7 +3264,14 @@ mod tests {
         let row = copy_row("repo", "ra-1");
         let bd = FakeBdClient::new();
 
-        let (payload, _) = build_copy_with_map(&bd, &paths, &row, false, None);
+        let (payload, _) = build_copy_with_map(
+            &bd,
+            &paths,
+            &row,
+            false,
+            None,
+            &RuntimeRefreshState::default(),
+        );
 
         assert_eq!(
             payload,
@@ -3202,18 +3318,66 @@ mod tests {
     }
 
     #[test]
+    fn detail_and_markdown_copy_decline_a_busy_hub() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::with_base(tmp.path());
+        let writer = HubLock::try_acquire(&hub_dir(&paths)).unwrap().unwrap();
+        let mut fresh = issue("ra-1", 2, "Should not be read");
+        fresh.description = Some("live description".into());
+        let bd = FakeBdClient::new()
+            .with_show(detail())
+            .with_show_issue(fresh);
+        let row = copy_row("session-tui", "ra-1");
+        let state = RuntimeRefreshState::default();
+        // Keep the writer locked until the worker returns or the deadline
+        // expires, so a blocking acquisition fails the test promptly.
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let detail = gather_detail(&bd, &paths, &row.issue.id);
+            let (payload, _) = build_copy_with_map(&bd, &paths, &row, true, None, &state);
+            let (command, _) = build_copy_with_map(&bd, &paths, &row, false, None, &state);
+            tx.send((detail, payload, command, bd.calls())).ok();
+        });
+        let result = rx.recv_timeout(Duration::from_secs(5));
+        drop(writer);
+        handle.join().unwrap();
+        let (detail, payload, command, calls) = result.expect("reads must decline a busy hub");
+        assert!(detail.unwrap_err().contains("refreshing"));
+        assert!(
+            payload.contains("Ready one"),
+            "expected cached row: {payload}"
+        );
+        assert!(!payload.contains("Should not be read") && !payload.contains("live description"));
+        assert!(command.contains("show ra-1"), "{command}");
+        assert!(calls.is_empty(), "{calls:?}");
+    }
+
+    #[test]
     fn markdown_copy_refreshes_the_row_from_bd_show() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::with_base(tmp.path());
         let mut fresh = issue("ra-1", 2, "Renamed after snapshot");
         fresh.description = Some("Current description from bd show --json".into());
-        let bd = FakeBdClient::new().with_show_issue(fresh);
+        let state = Arc::new(RuntimeRefreshState::default());
+        let read_state = Arc::clone(&state);
+        let reset_paths = paths.clone();
+        let bd = FakeBdClient::new()
+            .with_show_issue(fresh)
+            .with_call_hook(move |call| {
+                if matches!(call, crate::bd::Call::ShowIssue(..)) {
+                    assert!(read_state.hub_access.try_read().is_err());
+                    assert!(matches!(
+                        crate::cli::run_reset(&reset_paths, &mut io::sink()),
+                        Err(CliError::Refresh(RefreshError::AlreadyRefreshing))
+                    ));
+                }
+            });
 
         // The row intentionally carries stale cached metadata. Markdown copy
         // refreshes it when requested instead of disagreeing with a freshly
         // loaded native detail pane.
         let row = copy_row("session-tui", "ra-1");
-        let (payload, _) = build_copy_with_map(&bd, &paths, &row, true, None);
+        let (payload, _) = build_copy_with_map(&bd, &paths, &row, true, None, &state);
         assert!(
             payload.contains("Renamed after snapshot"),
             "fresh markdown title: {payload:?}"
@@ -3356,56 +3520,19 @@ mod tests {
         assert!(loaded.contains("ra-z70"), "{loaded}");
 
         let row = copy_row("session-tui", "ra-1");
-        let (payload, _) = build_copy_with_map(&bd, &paths, &row, true, None);
+        let (payload, _) = build_copy_with_map(
+            &bd,
+            &paths,
+            &row,
+            true,
+            None,
+            &RuntimeRefreshState::default(),
+        );
         assert!(payload.contains("Fresh title"), "{payload}");
         assert!(payload.contains("Current description"), "{payload}");
         assert!(
             refresh::read_hub_generation(&paths).unwrap().is_none(),
             "the locked read does not publish a hub generation"
-        );
-    }
-
-    #[test]
-    fn detail_and_markdown_copy_decline_while_hub_lock_is_held() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = Paths::with_base(tmp.path());
-        let hub = hub_dir(&paths);
-        fs::create_dir_all(&hub).unwrap();
-        let _held = HubLock::try_acquire(&hub)
-            .unwrap()
-            .expect("acquired the lock");
-        let mut fresh = issue("ra-1", 2, "Should not be read");
-        fresh.description = Some("live description".into());
-        let bd = FakeBdClient::new()
-            .with_show(detail())
-            .with_show_issue(fresh);
-        let row = copy_row("session-tui", "ra-1");
-
-        let error = gather_detail(&bd, &paths, "ra-1").expect_err("detail declines");
-        assert!(
-            error.to_lowercase().contains("refresh"),
-            "a busy lock is surfaced: {error}"
-        );
-
-        let (payload, _) = build_copy_with_map(&bd, &paths, &row, true, None);
-        assert!(
-            payload.contains("Ready one"),
-            "markdown copy keeps the cached row: {payload}"
-        );
-        assert!(
-            !payload.contains("Should not be read") && !payload.contains("live description"),
-            "markdown copy does not use a hub read that never ran: {payload}"
-        );
-
-        let (command, _) = build_copy_with_map(&bd, &paths, &row, false, None);
-        assert!(
-            command.contains("show ra-1"),
-            "shell copy does not need the hub: {command}"
-        );
-        assert!(
-            bd.calls().is_empty(),
-            "a held lock skips both hub reads: {:?}",
-            bd.calls()
         );
     }
 }

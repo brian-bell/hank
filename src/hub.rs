@@ -25,8 +25,8 @@ use crate::cli::{CliError, load_roster, sanitize};
 use crate::config::{Config, Paths};
 use crate::refresh::{
     self, AttributionCandidate, HubGenerationToken, HubLock, RefreshError, RefreshOutcome,
-    acquire_hub_lock, hub_generation_path, publish_hub_generation, read_hub_generation,
-    retire_hub_generation,
+    acquire_hub_lock, acquire_hub_read_lock, acquire_reset_lock, hub_generation_path,
+    publish_hub_generation, read_hub_generation, retire_hub_generation,
 };
 use crate::snapshot::{self, StatusFilter};
 
@@ -250,7 +250,7 @@ pub(crate) fn read_locked<T>(
     read: impl FnOnce(&Path) -> Result<T, BdError>,
 ) -> Result<T, String> {
     let hub = hub_dir(paths);
-    let _lock = acquire_hub_lock(paths).map_err(|error| match error {
+    let _lock = acquire_hub_read_lock(paths).map_err(|error| match error {
         RefreshError::AlreadyRefreshing => {
             "unavailable while another hank is refreshing; retry shortly".into()
         }
@@ -266,7 +266,7 @@ pub(crate) fn read_verified<T>(
     action: &str,
     read: impl FnOnce(&Path) -> Result<T, BdError>,
 ) -> Result<T, String> {
-    let _lock = acquire_hub_lock(paths).map_err(|error| match error {
+    let _lock = acquire_hub_read_lock(paths).map_err(|error| match error {
         RefreshError::AlreadyRefreshing => {
             format!("{action} unavailable while another hank is refreshing; retry shortly")
         }
@@ -417,16 +417,6 @@ pub fn tracked_repos_matching(
         .collect())
 }
 
-/// Prune under the hub lifecycle lock when the caller has no guard.
-pub(crate) fn prune_lifecycle(
-    bd: &impl BdClient,
-    paths: &Paths,
-    matches: impl Fn(&Path) -> bool,
-) -> Result<Vec<PathBuf>, HubError> {
-    let _lock = acquire_hub_lock(paths)?;
-    prune_repos(bd, paths, matches)
-}
-
 /// Unregister every hub repo that `matches` selects via `bd repo remove`, which
 /// also deletes the issues the hub hydrated from it. Returns the resolved paths
 /// removed (empty when the hub is not initialized or tracks no match).
@@ -473,7 +463,7 @@ pub fn reset(paths: &Paths) -> Result<(), HubError> {
 
 /// Reset while the caller retains the lock through clearing derived caches.
 pub(crate) fn reset_lifecycle(paths: &Paths) -> Result<bool, HubError> {
-    let lock = acquire_hub_lock(paths)?;
+    let lock = acquire_reset_lock(paths)?;
     reset_locked(paths, &lock)
 }
 
@@ -679,18 +669,28 @@ mod tests {
         });
         std::thread::scope(|scope| {
             let worker = scope.spawn(|| ensure_hub(&first, &paths, &Config::default()));
-            entered_rx
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .unwrap();
-            let second = FakeBdClient::new();
-            let result = ensure_hub(&second, &paths, &Config::default());
+            let deadline = std::time::Duration::from_secs(5);
+            if let Err(error) = entered_rx.recv_timeout(deadline) {
+                let _ = release_tx.send(());
+                panic!("first reconciler never reached init: {error}");
+            }
+            let (result_tx, result_rx) = std::sync::mpsc::channel();
+            let paths = &paths;
+            let competitor = scope.spawn(move || {
+                let second = FakeBdClient::new();
+                let result = ensure_hub(&second, paths, &Config::default());
+                let _ = result_tx.send((result, second.calls()));
+            });
+            let result = result_rx.recv_timeout(deadline);
             release_tx.send(()).unwrap();
             worker.join().unwrap().unwrap();
+            competitor.join().unwrap();
+            let (result, calls) = result.expect("second reconciler must respond while hub is busy");
             assert!(
                 matches!(result, Err(HubError::Lock(RefreshError::AlreadyRefreshing))),
                 "a second reconciler must decline: {result:?}"
             );
-            assert!(second.calls().is_empty(), "no concurrent bd mutations");
+            assert!(calls.is_empty(), "no concurrent bd mutations");
         });
     }
 
@@ -1010,6 +1010,26 @@ mod tests {
         assert!(paths.data_dir().exists(), "data dir preserved");
         // A second reset on the now-absent hub is a no-op.
         reset(&paths).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hub_operations_reject_symlinks_but_reset_unlinks_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::with_base(tmp.path());
+        let hub = hub_dir(&paths);
+        let target = tmp.path().join("another-hub");
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(paths.data_dir()).unwrap();
+        std::os::unix::fs::symlink(&target, &hub).unwrap();
+        let bd = FakeBdClient::new();
+
+        assert!(ensure_hub(&bd, &paths, &Config::default()).is_err());
+        assert!(HubLock::try_acquire_read(&hub).is_err());
+        assert!(bd.calls().is_empty());
+        reset(&paths).unwrap();
+        assert!(target.is_dir());
+        assert!(fs::symlink_metadata(&hub).is_err());
     }
 
     #[cfg(unix)]
