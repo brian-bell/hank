@@ -5,13 +5,15 @@
 //! [`crate::app::view::draw`]. Terminal setup/teardown installs a panic hook that
 //! restores the terminal (the session-tui pattern). See `plans/slices/slice-9.md`.
 
+mod startup_watch;
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{self, Stdout, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -32,7 +34,9 @@ use crate::hub::{self, hub_dir};
 use crate::refresh::{self, AttributionGeneration, HubGenerationToken, RefreshError};
 use crate::snapshot::{self, Row, Snapshot, StatusFilter};
 use crate::ui_state;
-use crate::watch::{BdJournal, Report, WatchList, Watcher};
+use crate::watch::{BdJournal, WatchList, Watcher};
+
+use self::startup_watch::{StartupOutcome, StartupWatch};
 
 /// How long the event thread blocks on `event::poll` before re-checking the stop
 /// flag, so a quit is observed promptly without a busy loop.
@@ -80,72 +84,8 @@ pub(crate) struct RuntimeRefreshState {
     /// The `--watch` watcher, if live refresh is on. Each refresh hands it the
     /// roster it reloaded, so a repo added mid-session gets a follower too.
     watcher: OnceLock<Watcher>,
-    startup_watch: StartupWatch,
+    startup_watch: Mutex<StartupWatch>,
     diagnostics: StartupDiagnostics,
-}
-
-/// Hold startup journal batches until the full refresh completes. An export
-/// covers only batches delivered before it begins. Late replay may cause an
-/// extra refresh, but an event racing an export can never be discarded.
-#[derive(Default)]
-struct StartupWatch {
-    inner: Mutex<StartupWatchState>,
-}
-
-#[derive(Default)]
-struct StartupWatchState {
-    active: bool,
-    pending: BTreeSet<PathBuf>,
-    covered: BTreeSet<PathBuf>,
-    full: bool,
-}
-
-impl StartupWatch {
-    fn hold(&self, scope: RefreshScope) -> Option<RefreshScope> {
-        let state = self.inner.lock().expect("startup watch poisoned");
-        if !state.active {
-            return Some(scope);
-        }
-        None
-    }
-
-    fn observe(&self, report: &Report) {
-        let mut state = self.inner.lock().expect("startup watch poisoned");
-        if !state.active {
-            return;
-        }
-        match report {
-            Report::Changed { repo, .. } => {
-                state.pending.insert(repo.clone());
-            }
-            Report::Rebaseline { .. } => state.full = true,
-            Report::Warning(_) => {}
-        }
-    }
-
-    fn before_export(&self, repo: &Path) {
-        let mut state = self.inner.lock().expect("startup watch poisoned");
-        if state.active && state.pending.remove(repo) {
-            state.covered.insert(repo.to_path_buf());
-        }
-    }
-
-    fn finish(&self, successful: bool) -> Option<RefreshScope> {
-        let mut state = self.inner.lock().expect("startup watch poisoned");
-        if !state.active {
-            return None;
-        }
-        state.active = false;
-        let covered = std::mem::take(&mut state.covered);
-        if !successful {
-            state.pending.extend(covered);
-        }
-        if state.full {
-            return Some(RefreshScope::Full);
-        }
-        let repos = std::mem::take(&mut state.pending);
-        (!repos.is_empty()).then_some(RefreshScope::Repos(repos))
-    }
 }
 
 struct StartupDiagnostics {
@@ -211,6 +151,10 @@ struct HubGenerationState {
 }
 
 impl RuntimeRefreshState {
+    fn lock_startup_watch(&self) -> MutexGuard<'_, StartupWatch> {
+        self.startup_watch.lock().expect("startup watch poisoned")
+    }
+
     // Serialize local hub workers before they attempt the cross-process lock.
     fn lock_hub_worker(&self) -> std::sync::RwLockWriteGuard<'_, HubGenerationState> {
         self.hub_access
@@ -377,12 +321,7 @@ fn event_loop(
     // born stale, holding the in-flight slot until that refresh completes.
     if watch {
         app.set_watching(true);
-        refresh_state
-            .startup_watch
-            .inner
-            .lock()
-            .expect("startup watch poisoned")
-            .active = true;
+        refresh_state.lock_startup_watch().begin();
         let tx = tx.clone();
         let state = Arc::clone(refresh_state);
         let observed_state = Arc::clone(refresh_state);
@@ -393,16 +332,17 @@ fn event_loop(
             roster_allows(paths.clone()),
             move |msg| {
                 let msg = match msg {
-                    Msg::WatchChanged(scope) => {
-                        state.startup_watch.hold(scope).map(Msg::WatchChanged)
-                    }
+                    Msg::WatchChanged(scope) => state
+                        .lock_startup_watch()
+                        .forward_batch(scope)
+                        .map(Msg::WatchChanged),
                     msg => Some(msg),
                 };
                 if let Some(msg) = msg {
                     let _ = tx.send(msg.into());
                 }
             },
-            move |report| observed_state.startup_watch.observe(report),
+            move |report| observed_state.lock_startup_watch().observe(report),
         );
         // Only ever set here, so this cannot already hold a watcher.
         let _ = refresh_state.watcher.set(watcher);
@@ -747,13 +687,17 @@ fn refresh_worker_for_roster(
         &mut metrics,
         &mut syncs,
     );
-    let caught_up = verified.is_some()
+    let startup_outcome = if verified.is_some()
         && syncs.as_ref().is_some_and(|(_, repos)| {
             repos
                 .iter()
                 .all(|repo| !matches!(repo.outcome, RepoSyncOutcome::Failed(_)))
-        });
-    let pending_watch = state.startup_watch.finish(caught_up);
+        }) {
+        StartupOutcome::Complete
+    } else {
+        StartupOutcome::Incomplete
+    };
+    let pending_watch = state.lock_startup_watch().finish(startup_outcome);
     state.diagnostics.refresh(&metrics, verified.is_some());
     let snapshot = verified.map(|read| {
         let _ = hub::save_snapshot(&paths, &read.snapshot, &read.roster, &read.map, &read.token);
@@ -1182,7 +1126,7 @@ fn gather_verified_snapshot(
                 compatibility.clone().map_err(CliError::VersionGate)
             },
             observe_roster: &|roster| state.watch_roster(paths, roster),
-            before_export: &|repo| state.startup_watch.before_export(repo),
+            before_export: &|repo| state.lock_startup_watch().before_export(repo),
         },
         &mut progress,
     );
@@ -1364,6 +1308,7 @@ mod tests {
     use crate::bd::{BdErrorKind, FakeBdClient, Issue};
     use crate::config::RepoEntry;
     use crate::refresh::HubLock;
+    use crate::watch::{Checkpoint, Report};
     use std::fs;
     use std::path::{Path, PathBuf};
 
@@ -1469,116 +1414,113 @@ mod tests {
         }
     }
 
-    fn catchup() -> StartupWatch {
-        StartupWatch {
-            inner: Mutex::new(StartupWatchState {
-                active: true,
-                ..Default::default()
-            }),
-        }
-    }
-
-    fn journal_change(repo: &str) -> Report {
+    fn journal_change(repo: &Path, seq: u64) -> Report {
         Report::Changed {
-            repo: PathBuf::from(repo),
-            checkpoint: crate::watch::Checkpoint {
-                seq: 1,
-                ts: "t1".into(),
+            repo: refresh::normalize_path(repo),
+            checkpoint: Checkpoint {
+                seq,
+                ts: format!("t{seq}"),
             },
         }
-    }
-
-    #[test]
-    fn startup_exports_cover_earlier_events_but_retain_racing_changes() {
-        let gate = catchup();
-        gate.observe(&journal_change("/a"));
-        gate.observe(&journal_change("/b"));
-        gate.before_export(Path::new("/a"));
-        gate.observe(&journal_change("/a")); // committed after a's export began
-        gate.before_export(Path::new("/b"));
-        assert!(
-            gate.hold(RefreshScope::Repos(
-                [PathBuf::from("/a"), PathBuf::from("/b")].into()
-            ))
-            .is_none()
-        );
-        assert_eq!(
-            gate.finish(true),
-            Some(RefreshScope::Repos([PathBuf::from("/a")].into()))
-        );
-        let later = RefreshScope::Repos([PathBuf::from("/c")].into());
-        assert_eq!(gate.hold(later.clone()), Some(later));
-    }
-
-    #[test]
-    fn startup_catchup_is_retried_if_export_sync_or_read_failed() {
-        let gate = catchup();
-        gate.observe(&journal_change("/a"));
-        gate.before_export(Path::new("/a"));
-        assert_eq!(
-            gate.finish(false),
-            Some(RefreshScope::Repos([PathBuf::from("/a")].into()))
-        );
-    }
-
-    #[test]
-    fn startup_truncation_remains_a_full_refresh_and_late_replay_is_safe() {
-        let gate = catchup();
-        gate.observe(&Report::Rebaseline { repo: "/a".into() });
-        gate.before_export(Path::new("/a"));
-        assert_eq!(gate.finish(true), Some(RefreshScope::Full));
-        // A debounced batch delivered after completion is conservatively kept.
-        assert_eq!(gate.hold(RefreshScope::Full), Some(RefreshScope::Full));
     }
 
     #[test]
     fn startup_worker_covers_backlog_and_retries_an_event_during_export() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::with_base(tmp.path());
-        let repo = seed_repo(tmp.path(), "repo", "ra");
+        let a = seed_repo(tmp.path(), "a", "ra");
+        let b = seed_repo(tmp.path(), "b", "rb");
         let state = Arc::new(RuntimeRefreshState::default());
-        state.startup_watch.inner.lock().unwrap().active = true;
-        state.startup_watch.observe(&Report::Changed {
-            repo: refresh::normalize_path(&repo),
-            checkpoint: crate::watch::Checkpoint {
-                seq: 1,
-                ts: "t1".into(),
-            },
-        });
+        state.lock_startup_watch().begin();
+        state.lock_startup_watch().observe(&journal_change(&a, 1));
+        state.lock_startup_watch().observe(&journal_change(&b, 1));
         let racing_state = Arc::clone(&state);
+        let racing_repo = b.clone();
         let bd = FakeBdClient::new()
-            .with_export_content(&repo, b"{\"id\":\"ra-1\"}\n".to_vec())
+            .with_export_content(&a, b"{\"id\":\"ra-1\"}\n".to_vec())
+            .with_export_content(&b, b"{\"id\":\"rb-1\"}\n".to_vec())
             .with_call_hook(move |call| {
-                if let crate::bd::Call::Export(repo, _) = call {
-                    racing_state.startup_watch.observe(&Report::Changed {
-                        repo: refresh::normalize_path(repo),
-                        checkpoint: crate::watch::Checkpoint {
-                            seq: 2,
-                            ts: "t2".into(),
-                        },
-                    });
+                if let crate::bd::Call::Export(repo, _) = call
+                    && repo == &racing_repo
+                {
+                    racing_state
+                        .lock_startup_watch()
+                        .observe(&journal_change(repo, 2));
                 }
             });
         let (tx, rx) = mpsc::channel();
         refresh_worker_with_state(
             &bd,
-            roster(&[&repo]),
+            roster(&[&a, &b]),
             paths,
             tx,
             state,
             RefreshScope::Full,
             StatusFilter::Ready,
         );
-        let messages: Vec<_> = rx.into_iter().collect();
-        assert!(messages.iter().any(|incoming| matches!(
-            incoming,
-            Incoming::Msg(Msg::RefreshCompleted {
+
+        assert_eq!(recv_msg(&rx), Msg::RefreshStarted);
+        assert!(matches!(
+            recv_msg(&rx),
+            Msg::RefreshCompleted {
                 snapshot: Some(_),
                 ..
-            })
-        )));
+            }
+        ));
+        assert_eq!(
+            recv_msg(&rx),
+            Msg::WatchChanged(RefreshScope::Repos([refresh::normalize_path(&b)].into()))
+        );
+    }
+
+    #[test]
+    fn startup_worker_requeues_covered_reports_after_partial_export_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::with_base(tmp.path());
+        let a = seed_repo(tmp.path(), "a", "ra");
+        let b = seed_repo(tmp.path(), "b", "rb");
+        let state = Arc::new(RuntimeRefreshState::default());
+        state.lock_startup_watch().begin();
+        state.lock_startup_watch().observe(&journal_change(&a, 1));
+        let bd = FakeBdClient::new()
+            .with_export_content(&a, b"{\"id\":\"ra-1\"}\n".to_vec())
+            .with_export_err(&b, bd_err())
+            .with_ready(vec![issue("ra-1", 1, "Ready")]);
+        let (tx, rx) = mpsc::channel();
+        refresh_worker_with_state(
+            &bd,
+            roster(&[&a, &b]),
+            paths,
+            tx,
+            state,
+            RefreshScope::Full,
+            StatusFilter::Ready,
+        );
+
+        assert_eq!(recv_any(&rx), Msg::RefreshStarted);
+        let Msg::RepoSyncs { repos, .. } = recv_any(&rx) else {
+            panic!("expected both repo outcomes before refresh completion");
+        };
         assert!(
-            matches!(messages.last(), Some(Incoming::Msg(Msg::WatchChanged(RefreshScope::Repos(repos)))) if repos.contains(&refresh::normalize_path(&repo)))
+            repos
+                .iter()
+                .any(|repo| { repo.path == a && repo.outcome == RepoSyncOutcome::Exported })
+        );
+        assert!(
+            repos.iter().any(|repo| {
+                repo.path == b && matches!(repo.outcome, RepoSyncOutcome::Failed(_))
+            })
+        );
+        assert!(matches!(
+            recv_any(&rx),
+            Msg::RefreshCompleted {
+                snapshot: Some(_),
+                ..
+            }
+        ));
+        assert_eq!(
+            recv_any(&rx),
+            Msg::WatchChanged(RefreshScope::Repos([refresh::normalize_path(&a)].into()))
         );
     }
 
