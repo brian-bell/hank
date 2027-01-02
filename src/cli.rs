@@ -502,7 +502,7 @@ fn prune_hub(
     if hub::tracked_repos_matching(paths, &matches)?.is_empty() {
         return Ok(());
     }
-    let pruned = match hub::prune_repos(bd, paths, &matches) {
+    let pruned = match hub::prune_lifecycle(bd, paths, &matches) {
         Err(HubError::Lock(RefreshError::AlreadyRefreshing)) => {
             writeln!(
                 out,

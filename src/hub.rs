@@ -422,17 +422,26 @@ pub fn tracked_repos_matching(
         .collect())
 }
 
-/// Unregister every hub repo that `matches` selects via `bd repo remove`, which
-/// also deletes the issues the hub hydrated from it. Returns the resolved paths
-/// removed (empty when the hub is not initialized or tracks no match).
-///
-/// Declines when another process holds the lifecycle lock.
-pub fn prune_repos(
+/// Prune under the hub lifecycle lock when the caller has no guard.
+pub(crate) fn prune_lifecycle(
     bd: &impl BdClient,
     paths: &Paths,
     matches: impl Fn(&Path) -> bool,
 ) -> Result<Vec<PathBuf>, HubError> {
     let _lock = acquire_hub_lock(paths)?;
+    prune_repos(bd, paths, matches)
+}
+
+/// Unregister every hub repo that `matches` selects via `bd repo remove`, which
+/// also deletes the issues the hub hydrated from it. Returns the resolved paths
+/// removed (empty when the hub is not initialized or tracks no match).
+///
+/// The caller must hold the hub lifecycle lock through pruning and cache invalidation.
+pub fn prune_repos(
+    bd: &impl BdClient,
+    paths: &Paths,
+    matches: impl Fn(&Path) -> bool,
+) -> Result<Vec<PathBuf>, HubError> {
     let targets = tracked_repos_matching(paths, matches)?;
     if targets.is_empty() {
         return Ok(Vec::new());
@@ -929,6 +938,7 @@ mod tests {
         seed_hub_config(&hub, &[&ra, &rb_relative]);
         let bd = FakeBdClient::new();
 
+        let _lock = acquire_hub_lock(&paths).unwrap();
         let removed = prune_repos(&bd, &paths, |p| normalize(p) == normalize(&rb)).unwrap();
 
         assert_eq!(removed, vec![hub.join(&rb_relative)]);
@@ -942,6 +952,7 @@ mod tests {
         let paths = Paths::with_base(tmp.path());
         let bd = FakeBdClient::new();
 
+        let _lock = acquire_hub_lock(&paths).unwrap();
         let removed = prune_repos(&bd, &paths, |_| true).unwrap();
 
         assert!(removed.is_empty());
@@ -962,6 +973,7 @@ mod tests {
             kind: crate::bd::BdErrorKind::NonZeroExit { code: Some(1) },
         });
 
+        let _lock = acquire_hub_lock(&paths).unwrap();
         let err = prune_repos(&bd, &paths, |_| true).unwrap_err();
 
         assert!(matches!(err, HubError::Bd(_)), "{err:?}");
