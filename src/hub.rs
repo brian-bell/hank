@@ -184,17 +184,12 @@ pub(crate) fn refresh_and_read(
     (request.observe_roster)(&roster);
     let previous = match (request.only, request.previous) {
         (None, Some((_, candidate))) => Some(candidate),
-        (Some(_), Some((token, candidate))) => match generation_matches(paths, token) {
-            Ok(true) => Some(candidate),
-            Ok(false) => None,
-            Err(RefreshError::Generation { source, .. })
-                if source.kind() == std::io::ErrorKind::InvalidData =>
-            {
-                None
-            }
-            Err(error) => return Err(error.into()),
-        },
-        (_, None) => None,
+        (Some(_), Some((token, candidate)))
+            if generation_matches(paths, token).unwrap_or(false) =>
+        {
+            Some(candidate)
+        }
+        _ => None,
     };
     let started = Instant::now();
     let witness = reconcile_witness(paths, &roster)?;

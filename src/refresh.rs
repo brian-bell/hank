@@ -411,6 +411,21 @@ pub(crate) fn hub_generation_path(paths: &Paths) -> PathBuf {
 
 /// Invalidate verified reads before mutating the hub under the lifecycle lock.
 pub(crate) fn retire_hub_generation(paths: &Paths) -> Result<(), RefreshError> {
+    let hub = hub_dir(paths);
+    match fs::symlink_metadata(&hub) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(RefreshError::Generation {
+                path: hub,
+                source: std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "hub is a symlink; run `hank reset` to recover the hub",
+                ),
+            });
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(source) => return Err(RefreshError::Generation { path: hub, source }),
+    }
     let path = hub_generation_path(paths);
     match fs::remove_file(&path) {
         Ok(()) => Ok(()),
@@ -2256,6 +2271,21 @@ mod tests {
 
         assert!(HubLock::try_acquire(&hub_dir(&paths)).unwrap().is_some());
         drop(inherited);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generation_retirement_rejects_a_symlinked_hub() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::with_base(tmp.path());
+        let other = tempfile::tempdir().unwrap();
+        let marker = other.path().join(GENERATION_FILE);
+        fs::write(&marker, "another hub's marker").unwrap();
+        fs::create_dir_all(paths.data_dir()).unwrap();
+        std::os::unix::fs::symlink(other.path(), hub_dir(&paths)).unwrap();
+
+        assert!(retire_hub_generation(&paths).is_err());
+        assert_eq!(fs::read_to_string(marker).unwrap(), "another hub's marker");
     }
 
     #[test]
